@@ -44,34 +44,65 @@ pub struct KeyState {
     pub keymap: xkb::Keymap,
     state: xkb::State,
     pub text: String,
+    /// Original unstripped keymap text when compiled with repeat disabled, so
+    /// unchanged `SetKeymap` updates can still be skipped.
+    raw_text: Option<String>,
     last_mods: (u32, u32, u32, u32),
 }
 
 impl KeyState {
     pub fn from_text(text: &str) -> Result<Self> {
+        Self::compile(text, false)
+    }
+
+    pub fn compile(text: &str, disable_repeat: bool) -> Result<Self> {
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_string(
+        let mut keymap = xkb::Keymap::new_from_string(
             &ctx,
             text.to_owned(),
             xkb::KEYMAP_FORMAT_TEXT_V1,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         )
         .ok_or_else(|| Error::Xkb("cannot compile keymap text".into()))?;
+        let (compiled, raw_text) = if disable_repeat {
+            keymap = disable_key_repeat(&ctx, &keymap)?;
+            (
+                keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+                Some(text.to_owned()),
+            )
+        } else {
+            (text.to_owned(), None)
+        };
         let state = xkb::State::new(&keymap);
         Ok(Self {
             keymap,
             state,
-            text: text.to_owned(),
+            text: compiled,
+            raw_text,
             last_mods: (0, 0, 0, 0),
         })
     }
 
+    pub fn matches(&self, text: &str) -> bool {
+        self.raw_text.as_deref() == Some(text) || self.text == text
+    }
+
+    #[cfg(test)]
     pub fn default_us() -> Result<Self> {
-        let text = keymap_from_names(&KeymapNames {
-            layout: "us".into(),
-            ..Default::default()
-        })?;
-        Self::from_text(&text)
+        Self::load(None, false)
+    }
+
+    pub fn load(text: Option<&str>, disable_repeat: bool) -> Result<Self> {
+        match text {
+            Some(t) => Self::compile(t, disable_repeat),
+            None => Self::compile(
+                &keymap_from_names(&KeymapNames {
+                    layout: "us".into(),
+                    ..Default::default()
+                })?,
+                disable_repeat,
+            ),
+        }
     }
 
     /// Apply a key event. Returns the new `(depressed, latched, locked, group)`
@@ -182,6 +213,70 @@ impl KeyState {
         self.state = xkb::State::new(&self.keymap);
         self.last_mods = (0, 0, 0, 0);
     }
+}
+
+/// Rewrite libxkbcommon's canonical XKB v1 keymap so auto-repeat is disabled on
+/// every key (`xkb_keymap_key_repeats` is false for all keys).
+fn disable_key_repeat(ctx: &xkb::Context, keymap: &xkb::Keymap) -> Result<xkb::Keymap> {
+    let canonical = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let mut out = String::with_capacity(canonical.len() + 32);
+    let mut in_symbols = false;
+    let mut found_symbols = false;
+
+    for line in canonical.lines() {
+        if !in_symbols && line.starts_with("xkb_symbols ") && line.ends_with('{') {
+            in_symbols = true;
+            found_symbols = true;
+            out.push_str(line);
+            out.push_str("\n\tkey.repeat = false;\n");
+            continue;
+        }
+        if in_symbols {
+            if line == "};" {
+                in_symbols = false;
+            } else if is_repeat_true(line) {
+                out.push_str("\t\trepeat= No");
+                if line.trim_end().ends_with(',') {
+                    out.push(',');
+                }
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !found_symbols {
+        return Err(Error::Xkb("keymap has no xkb_symbols section".into()));
+    }
+
+    let stripped = xkb::Keymap::new_from_string(
+        ctx,
+        out,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or_else(|| Error::Xkb("cannot compile non-repeating keymap".into()))?;
+    for raw in stripped.min_keycode().raw()..=stripped.max_keycode().raw() {
+        if stripped.key_repeats(xkb::Keycode::new(raw)) {
+            return Err(Error::Xkb(format!(
+                "keycode {raw} still repeats after stripping repeat"
+            )));
+        }
+    }
+    Ok(stripped)
+}
+
+fn is_repeat_true(line: &str) -> bool {
+    let Some(val) = line
+        .trim()
+        .strip_prefix("repeat")
+        .and_then(|r| r.trim_start().strip_prefix('='))
+    else {
+        return false;
+    };
+    let val = val.trim_end_matches(',').trim();
+    val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true")
 }
 
 #[cfg(test)]
@@ -321,5 +416,75 @@ mod tests {
         assert_eq!(new.carry_over(&old, [KEY_CAPSLOCK]).2, lock);
         new.update(KEY_CAPSLOCK, false);
         assert_eq!(new.mods().2, lock);
+    }
+
+    #[test]
+    fn disable_key_repeat_clears_all_keys_and_preserves_symbols() {
+        for (layout, variant, options) in [
+            ("us", "", Some("ctrl:nocaps")),
+            ("dk", "", None),
+            ("de", "", None),
+            ("tr", "us", None),
+            ("jp", "", None),
+            ("us,ru", "", None),
+        ] {
+            let text = keymap_from_names(&KeymapNames {
+                layout: layout.into(),
+                variant: variant.into(),
+                options: options.map(Into::into),
+                ..Default::default()
+            })
+            .unwrap();
+            let normal = KeyState::from_text(&text).unwrap();
+            let no_repeat = KeyState::compile(&text, true).unwrap();
+            let roundtrip = KeyState::from_text(&no_repeat.text).unwrap();
+
+            assert!(normal.keymap.key_repeats(xkb::Keycode::new(39)));
+            for raw in roundtrip.keymap.min_keycode().raw()..=roundtrip.keymap.max_keycode().raw() {
+                assert!(!roundtrip.keymap.key_repeats(xkb::Keycode::new(raw)));
+            }
+            assert_eq!(no_repeat.keymap.num_layouts(), normal.keymap.num_layouts());
+            assert_eq!(
+                no_repeat
+                    .keymap
+                    .key_get_syms_by_level(xkb::Keycode::new(39), 0, 0),
+                normal
+                    .keymap
+                    .key_get_syms_by_level(xkb::Keycode::new(39), 0, 0)
+            );
+            if layout == "tr" {
+                assert!(text.contains('ı'));
+                assert!(no_repeat.text.contains('ı'));
+            }
+        }
+    }
+
+    #[test]
+    fn disable_key_repeat_neutralizes_explicit_repeat_without_touching_strings() {
+        let text = keymap_from_names(&KeymapNames {
+            layout: "us".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let sym = text.find("xkb_symbols").expect("xkb_symbols section");
+        let sym_brace = text[sym..].find('{').expect("xkb_symbols brace") + sym;
+        let mut with_repeat = format!(
+            "{}\n\tname[2]=\"Turkish ı repeat= Yes\";{}",
+            &text[..=sym_brace],
+            &text[sym_brace + 1..]
+        );
+        let ad01 = with_repeat.find("key <AD01>").expect("key <AD01>");
+        let ad01_brace = with_repeat[ad01..].find('{').expect("<AD01> brace") + ad01;
+        with_repeat.insert_str(ad01_brace + 1, " repeat = yes,");
+
+        assert!(KeyState::from_text(&with_repeat)
+            .unwrap()
+            .keymap
+            .key_repeats(xkb::Keycode::new(24)));
+        let no_repeat = KeyState::compile(&with_repeat, true).unwrap();
+        assert!(no_repeat
+            .text
+            .contains("name[2]=\"Turkish ı repeat= Yes\";"));
+        assert!(!no_repeat.keymap.key_repeats(xkb::Keycode::new(24)));
     }
 }
