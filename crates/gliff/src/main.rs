@@ -810,8 +810,13 @@ fn tab_names(ui: &App) -> Vec<String> {
     names
 }
 
-/// Rebuild the tabs from the config and the running sessions.
+/// Rebuild the tabs from the config and the running sessions. Not while a
+/// tab is dragged, which would replace the tab under the drag; its end
+/// rebuilds them.
 fn refresh_tabs(ui: &Rc<App>) {
+    if ui.dragged_tab.borrow().is_some() {
+        return;
+    }
     while let Some(tab) = ui.tabs.first_child() {
         ui.tabs.remove(&tab);
     }
@@ -1288,10 +1293,12 @@ fn install_tab_drop(ui: &Rc<App>) {
     strip.add_controller(drop);
 }
 
-/// Put the dragged tab after the last other tab whose middle is left of
-/// `x`, measured in `strip`, or first. Measuring against the others, never
+/// Put the dragged tab after the last other tab whose middle is before `x`
+/// (left of it, or right of it in a right-to-left layout), measured in
+/// `strip`, or first. Measuring against the others, never
 /// the outline, keeps it from flipping back and forth under the pointer.
 fn place_dragged_tab(tabs: &gtk::Box, dragged: &gtk::Widget, strip: &gtk::Widget, x: f64) {
+    let rtl = tabs.direction() == gtk::TextDirection::Rtl;
     let mut after = None;
     let mut child = tabs.first_child();
     while let Some(tab) = child {
@@ -1299,10 +1306,18 @@ fn place_dragged_tab(tabs: &gtk::Box, dragged: &gtk::Widget, strip: &gtk::Widget
         if &tab == dragged {
             continue;
         }
-        match tab.compute_bounds(strip) {
-            Some(b) if x >= (b.x() + b.width() / 2.0) as f64 => after = Some(tab),
-            _ => break,
+        let past = tab.compute_bounds(strip).is_some_and(|b| {
+            let middle = (b.x() + b.width() / 2.0) as f64;
+            if rtl {
+                x <= middle
+            } else {
+                x >= middle
+            }
+        });
+        if !past {
+            break;
         }
+        after = Some(tab);
     }
     if dragged.prev_sibling() != after {
         tabs.reorder_child_after(dragged, after.as_ref());
