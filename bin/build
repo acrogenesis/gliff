@@ -9,34 +9,39 @@ if ! command -v cargo >/dev/null 2>&1 && [ -d "$HOME/.cargo/bin" ]; then
   PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-# Install what the build needs and is missing: Rust, the C toolchain and nasm
-# for the vendored OpenH264, pkg-config, and the headers of the libraries
-# gliff links against (Arch ships them with the libraries). Everything present
-# means nothing to do, which is always the case under makepkg.
+# Install what the build needs and is missing: Rust, the C toolchain for the
+# vendored OpenH264, pkg-config, and the headers of the libraries gliff links
+# against (Arch ships them with the libraries), plus nasm, which only speeds
+# up OpenH264. Everything present means nothing to do, which is always the
+# case under makepkg.
 if command -v pacman >/dev/null 2>&1; then
-  need="gcc pkgconf nasm gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libxkbcommon wayland dbus vulkan-icd-loader"
+  need="gcc pkgconf gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libxkbcommon wayland dbus vulkan-icd-loader"
   if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
     need="rust $need"
   fi
-  # pacman -T prints the dependencies that are not satisfied.
+  # pacman -T prints the dependencies that are not satisfied; names with
+  # versions resolve to the package that provides them.
   # shellcheck disable=SC2086
-  missing="$(pacman -T $need || true)"
-  if [ -n "$missing" ]; then
-    # Resolve names with versions to the package that provides them.
-    packages="$(printf '%s\n' "$missing" | sed 's/[<>=].*//' | tr '\n' ' ')"
-    if [ ! -t 0 ]; then
-      echo "Missing build dependencies; install them with:" >&2
-      echo "  sudo pacman -S --needed $packages" >&2
-      exit 1
-    fi
-    echo "Installing build dependencies: $packages"
+  missing="$(pacman -T $need | sed 's/[<>=].*//' | tr '\n' ' ' || true)"
+  if [ -t 0 ]; then
     # shellcheck disable=SC2086
-    sudo pacman -S --needed --noconfirm $packages
+    missing="$missing$(pacman -T nasm || true)"
+    if [ -n "$missing" ]; then
+      echo "Installing build dependencies: $missing"
+      # shellcheck disable=SC2086
+      sudo pacman -S --needed --noconfirm $missing
+    fi
+  elif [ -n "${missing% }" ]; then
+    # Without a terminal, as from the launcher, sudo cannot ask.
+    echo "Missing build dependencies; install them with:" >&2
+    echo "  sudo pacman -S --needed $missing" >&2
+    exit 1
   fi
 fi
 
-# rustup is installed but has no toolchain yet.
-if command -v rustup >/dev/null 2>&1 && ! rustup which cargo >/dev/null 2>&1; then
+# A rustup with no toolchain yet, where cargo is its proxy, needs one. A
+# cargo that already runs is left alone, and so is rustup's default.
+if ! cargo --version >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
   rustup default stable
 fi
 
