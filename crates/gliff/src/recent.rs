@@ -1,7 +1,7 @@
 //! The machines this client has connected to, in the order they were first
 //! connected, kept in `$XDG_CONFIG_HOME/gliff/config.toml` so the header can
-//! offer them again as tabs. It also keeps which of them were connected and
-//! which was shown, so a reopened window connects to them again.
+//! offer them again as tabs. A reopened window connects to none of them
+//! until its tab is clicked.
 
 use std::path::{Path, PathBuf};
 
@@ -11,12 +11,6 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     #[serde(default, alias = "recent_machines")]
     pub machines: Vec<String>,
-    /// The machines with a running session, in tab order of opening.
-    #[serde(default)]
-    pub open: Vec<String>,
-    /// The machine the window showed last.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shown: Option<String>,
 }
 
 impl Config {
@@ -61,11 +55,6 @@ impl Config {
         config.machines.retain(|m| !m.trim().is_empty());
         let mut seen = std::collections::HashSet::new();
         config.machines.retain(|m| seen.insert(m.clone()));
-        // Only remembered machines can be reopened.
-        let machines = config.machines.clone();
-        config.open.retain(|m| machines.contains(m));
-        let mut seen = std::collections::HashSet::new();
-        config.open.retain(|m| seen.insert(m.clone()));
         Ok(config)
     }
 
@@ -81,21 +70,6 @@ impl Config {
 
     pub fn forget(&mut self, machine: &str) {
         self.machines.retain(|m| m != machine);
-        self.set_open(machine, false);
-        if self.shown.as_deref() == Some(machine) {
-            self.shown = None;
-        }
-    }
-
-    /// Record whether `machine` has a running session, to reconnect it when
-    /// the window opens again.
-    pub fn set_open(&mut self, machine: &str, open: bool) {
-        let listed = self.open.iter().any(|m| m == machine);
-        if open && !listed {
-            self.open.push(machine.to_string());
-        } else if !open {
-            self.open.retain(|m| m != machine);
-        }
     }
 
     /// Move `machine` to just before `target`, or just after it with
@@ -146,34 +120,9 @@ mod tests {
     }
 
     #[test]
-    fn set_open_records_each_machine_once() {
-        let mut c = Config::default();
-        c.set_open("a", true);
-        c.set_open("b", true);
-        c.set_open("a", true);
-        assert_eq!(c.open, vec!["a", "b"]);
-        c.set_open("a", false);
-        assert_eq!(c.open, vec!["b"]);
-    }
-
-    #[test]
-    fn forget_closes_and_unshows_the_machine() {
-        let mut c = Config::default();
-        c.remember("a");
-        c.set_open("a", true);
-        c.shown = Some("a".into());
-        c.forget("a");
-        assert!(c.machines.is_empty() && c.open.is_empty());
-        assert_eq!(c.shown, None);
-    }
-
-    #[test]
-    fn parse_keeps_only_remembered_open_machines() {
-        let c =
-            Config::parse("machines = [\"a\", \"b\"]\nopen = [\"b\", \"x\", \"b\"]\nshown = \"b\"")
-                .unwrap();
-        assert_eq!(c.open, vec!["b"]);
-        assert_eq!(c.shown.as_deref(), Some("b"));
+    fn parse_ignores_the_old_open_and_shown_keys() {
+        let c = Config::parse("machines = [\"a\", \"b\"]\nopen = [\"b\"]\nshown = \"b\"").unwrap();
+        assert_eq!(c.machines, vec!["a", "b"]);
     }
 
     #[test]
@@ -206,8 +155,6 @@ mod tests {
         let mut c = Config::default();
         c.remember("b");
         c.remember("a");
-        c.set_open("a", true);
-        c.shown = Some("a".into());
         let text = toml::to_string(&c).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), c);
     }
