@@ -115,6 +115,9 @@ struct App {
     capturing: Cell<bool>,
     /// A tab per machine, to the left of the address bar.
     tabs: gtk::Box,
+    /// The tab being dragged, shown as an outline that moves to where the
+    /// drag would drop it.
+    dragged_tab: RefCell<Option<gtk::Widget>>,
     /// Expands into the address bar; hidden while the address bar shows.
     add_btn: gtk::Button,
     /// Holds the address bar, which shows only while adding a machine, or
@@ -339,10 +342,15 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     let tabs = gtk::Box::builder().spacing(6).build();
     let tabs_scroller = gtk::ScrolledWindow::builder()
         .child(&tabs)
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .css_classes(["tab-strip"])
+        // External scrolls without drawing a scrollbar: an overlay
+        // scrollbar would sit on top of the tab pills.
+        .hscrollbar_policy(gtk::PolicyType::External)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_width(true)
         .build();
+    install_wheel_scroll(&tabs_scroller);
+    install_drag_autoscroll(&tabs_scroller);
     header.pack_start(&tabs_scroller);
     header.pack_start(&add_btn);
     header.pack_start(&add_revealer);
@@ -430,6 +438,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         video_focused: Cell::new(false),
         capturing: Cell::new(false),
         tabs,
+        dragged_tab: RefCell::new(None),
         add_btn,
         add_revealer,
         entry: entry.clone(),
@@ -450,6 +459,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
+    install_tab_drop(&ui);
     refresh_tabs(&ui);
 
     // Fullscreen toggle.
@@ -477,6 +487,11 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         ".machine-tab { border-radius: 8px; }",
         ".machine-tab:hover { background: alpha(currentColor, 0.07); }",
         ".machine-tab.active { background: alpha(currentColor, 0.14); }",
+        // The dragged tab leaves an outline of itself where it would drop.
+        ".machine-tab.dragging { background: none; box-shadow: inset 0 0 0 1.5px alpha(currentColor, 0.35); }",
+        ".machine-tab.dragging > * { opacity: 0; }",
+        // The outline shows where a tab lands; the strip needs no drop frame.
+        ".tab-strip:drop(active) { outline: none; box-shadow: none; }",
         ".machine-tab > .tab-label { padding: 5px 2px 5px 12px; font-weight: bold; }",
         ".machine-tab > button { background: none; border: none; outline: none; box-shadow: none; min-height: 0; }",
         ".machine-tab > button.tab-action { padding: 0; min-width: 22px; min-height: 22px; margin-right: 4px; color: alpha(currentColor, 0.55); -gtk-icon-size: 12px; }",
@@ -789,13 +804,20 @@ fn tab_names(ui: &App) -> Vec<String> {
     names
 }
 
-/// Rebuild the tabs from the config and the running sessions.
+/// Rebuild the tabs from the config and the running sessions. Not while a
+/// tab is dragged, which would replace the tab under the drag; its end
+/// rebuilds them.
 fn refresh_tabs(ui: &Rc<App>) {
+    if ui.dragged_tab.borrow().is_some() {
+        return;
+    }
     while let Some(tab) = ui.tabs.first_child() {
         ui.tabs.remove(&tab);
     }
+    let saved = Config::load(&ui.config_path).machines;
     for name in tab_names(ui) {
-        ui.tabs.append(&machine_tab(ui, &name));
+        ui.tabs
+            .append(&machine_tab(ui, &name, saved.contains(&name)));
     }
     // An empty scroller still claims its minimum width, which would push
     // the address bar away from where the first tab starts.
@@ -809,9 +831,11 @@ fn refresh_tabs(ui: &Rc<App>) {
 }
 
 /// A machine's tab: its name, which shows that machine, and a button that
-/// appears on hover: stop for a running session, forget for the rest. Tabs
-/// can be dragged into a new order.
-fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
+/// appears on hover: stop for a running session, forget for the rest. A
+/// tab `saved` in the config can be dragged into a new order; the others,
+/// such as a first connection still pending, stay after those, as the order
+/// kept has no place for them.
+fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
     let session = find_session(ui, name);
     let running = session.is_some();
     // The name is a plain label and the whole tab takes the click, so no
@@ -853,9 +877,15 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         .valign(gtk::Align::Center)
         .focusable(false)
         .build();
-    let tab = gtk::Box::builder().css_classes(["machine-tab"]).build();
+    let tab = gtk::Box::builder()
+        .css_classes(["machine-tab"])
+        .name(name)
+        .build();
     if session.as_ref().is_some_and(|s| is_active(ui, s)) {
         tab.add_css_class("active");
+    }
+    if !saved {
+        tab.add_css_class("unsaved");
     }
     tab.append(&label);
     tab.append(&action);
@@ -884,18 +914,7 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     action.add_controller(hover);
 
     // The handlers rebuild the tabs, so they run once the click is done
-    // with the widget that received it. The action button claims its own
-    // clicks, so this sees only the rest of the tab.
-    let click = gtk::GestureClick::builder().button(1).build();
-    {
-        let ui = ui.clone();
-        let name = name.to_string();
-        click.connect_released(move |_, _, _, _| {
-            let (ui, name) = (ui.clone(), name.clone());
-            glib::idle_add_local_once(move || select_tab(&ui, &name));
-        });
-    }
-    tab.add_controller(click);
+    // with the widget that received it.
     {
         let ui = ui.clone();
         let name = name.to_string();
@@ -911,18 +930,93 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         });
     }
 
-    // Drag to reorder. The source runs in the capture phase so a drag
-    // starting on the name wins over the button's click and the header's
-    // window move.
+    // Drag to reorder, and click to select. A press anywhere on the tab
+    // but its action button is claimed at once, in the capture phase, so
+    // the header's window handle never sees it: GTK starts a drag only
+    // 100ms after the press, and a quicker move would otherwise reach the
+    // handle first, which moves (on Hyprland, floats) the whole window. The
+    // claim also keeps the press from any click gesture on the tab, so a
+    // press that ends without a drag is the click.
     let drag = gtk::DragSource::builder()
         .actions(gdk::DragAction::MOVE)
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
+    // Where the current press began, while it may still be a click: not on
+    // the action button, not moved past the drag threshold, not cancelled.
+    // A quick or refused drag is no click either.
+    let press = Rc::new(Cell::new(None::<(f64, f64)>));
+    {
+        let (action, press) = (action.clone(), press.clone());
+        drag.connect_begin(move |source, sequence| {
+            let point = source.point(sequence).filter(|&(x, y)| {
+                !source
+                    .widget()
+                    .and_then(|tab| tab.pick(x, y, gtk::PickFlags::DEFAULT))
+                    .is_some_and(|w| w == action || w.is_ancestor(&action))
+            });
+            press.set(point);
+            if point.is_some() {
+                source.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+    {
+        let press = press.clone();
+        drag.connect_update(move |source, sequence| {
+            let (Some((x0, y0)), Some((x, y)), Some(tab)) =
+                (press.get(), source.point(sequence), source.widget())
+            else {
+                return;
+            };
+            if tab.drag_check_threshold(x0 as i32, y0 as i32, x as i32, y as i32) {
+                press.set(None);
+            }
+        });
+    }
+    {
+        let ui = ui.clone();
+        drag.connect_drag_begin(move |source, _| {
+            if let Some(tab) = source.widget() {
+                tab.add_css_class("dragging");
+                ui.dragged_tab.replace(Some(tab));
+            }
+        });
+    }
+    // Dropped or not, the tabs are rebuilt from the config, which a drop
+    // has just reordered and a cancelled drag left as it was.
+    {
+        let ui = ui.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            ui.dragged_tab.take();
+            let ui = ui.clone();
+            glib::idle_add_local_once(move || refresh_tabs(&ui));
+        });
+    }
+    {
+        let press = press.clone();
+        drag.connect_cancel(move |_, _| press.set(None));
+    }
+    {
+        let ui = ui.clone();
+        let name = name.to_string();
+        drag.connect_end(move |_, _| {
+            if press.take().is_some() {
+                let (ui, name) = (ui.clone(), name.clone());
+                glib::idle_add_local_once(move || select_tab(&ui, &name));
+            }
+        });
+    }
     {
         let name = name.to_string();
         drag.connect_prepare(move |source, x, y| {
-            if let Some(tab) = source.widget() {
-                let icon = gtk::WidgetPaintable::new(Some(&tab));
+            if !saved {
+                return None;
+            }
+            // A still image: the tab itself turns into the outline.
+            if let Some(icon) = source
+                .widget()
+                .map(|tab| gtk::WidgetPaintable::new(Some(&tab)).current_image())
+            {
                 source.set_icon(Some(&icon), x as i32, y as i32);
             }
             Some(gdk::ContentProvider::for_value(&name.to_value()))
@@ -930,22 +1024,95 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     }
     tab.add_controller(drag);
 
-    let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+    tab
+}
+
+/// Let a plain wheel scroll the tab strip sideways. GTK turns vertical
+/// scrolling sideways only with Shift held, and the strip scrolls only
+/// sideways; a sideways scroll, as from a touchpad, is left to GTK.
+fn install_wheel_scroll(scroller: &gtk::ScrolledWindow) {
+    let scroll = gtk::EventControllerScroll::builder()
+        .flags(gtk::EventControllerScrollFlags::BOTH_AXES)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    let adj = scroller.hadjustment();
+    scroll.connect_scroll(move |c, dx, dy| {
+        if dx != 0.0 || dy == 0.0 {
+            return glib::Propagation::Proceed;
+        }
+        // GTK's own step for a wheel notch on a strip this wide.
+        let step = match c.unit() {
+            gdk::ScrollUnit::Wheel => adj.page_size().powf(2.0 / 3.0),
+            _ => 1.0,
+        };
+        adj.set_value(adj.value() + dy * step);
+        glib::Propagation::Stop
+    });
+    scroller.add_controller(scroll);
+}
+
+/// How close to an edge of the tab strip, in pixels, a dragged tab scrolls
+/// it, and how fast it scrolls at the very edge, in pixels a second.
+const AUTOSCROLL_EDGE: f64 = 48.0;
+const AUTOSCROLL_SPEED: f64 = 900.0;
+
+/// Scroll velocity for a drag at `x` across a strip `width` wide: negative
+/// near the left edge, positive near the right, faster the closer it is.
+fn autoscroll_velocity(x: f64, width: f64) -> f64 {
+    let edge = AUTOSCROLL_EDGE.min(width / 2.0);
+    if edge <= 0.0 {
+        return 0.0;
+    }
+    if x < edge {
+        -AUTOSCROLL_SPEED * (edge - x.max(0.0)) / edge
+    } else if x > width - edge {
+        AUTOSCROLL_SPEED * (x.min(width) - (width - edge)) / edge
+    } else {
+        0.0
+    }
+}
+
+/// With the scrollbar hidden, a tab dragged to an edge of the strip scrolls
+/// it, so it can be dropped next to tabs that were out of view. The frame
+/// clock ticks only while a drag is over the strip.
+fn install_drag_autoscroll(scroller: &gtk::ScrolledWindow) {
+    let motion = gtk::DropControllerMotion::new();
+    let x = Rc::new(Cell::new(None::<f64>));
+    let tick = Rc::new(RefCell::new(None::<gtk::TickCallbackId>));
     {
-        let ui = ui.clone();
-        let name = name.to_string();
-        drop.connect_drop(move |target, value, x, _| {
-            let Ok(dragged) = value.get::<String>() else {
-                return false;
+        let (x, tick, adj) = (x.clone(), tick.clone(), scroller.hadjustment());
+        motion.connect_enter(move |c, at, _| {
+            x.set(Some(at));
+            let Some(strip) = c.widget().filter(|_| tick.borrow().is_none()) else {
+                return;
             };
-            let after = target.widget().is_some_and(|w| x > w.width() as f64 / 2.0);
-            let (ui, name) = (ui.clone(), name.clone());
-            glib::idle_add_local_once(move || move_tab(&ui, &dragged, &name, after));
-            true
+            let (x, adj) = (x.clone(), adj.clone());
+            let last = Cell::new(None::<i64>);
+            let id = strip.add_tick_callback(move |strip, clock| {
+                let now = clock.frame_time();
+                let dt = last
+                    .replace(Some(now))
+                    .map_or(0.0, |t| (now - t) as f64 / 1e6);
+                if let Some(at) = x.get() {
+                    let v = autoscroll_velocity(at, strip.width() as f64);
+                    adj.set_value(adj.value() + v * dt.min(0.1));
+                }
+                glib::ControlFlow::Continue
+            });
+            tick.replace(Some(id));
         });
     }
-    tab.add_controller(drop);
-    tab
+    {
+        let x = x.clone();
+        motion.connect_motion(move |_, at, _| x.set(Some(at)));
+    }
+    motion.connect_leave(move |_| {
+        x.set(None);
+        if let Some(id) = tick.borrow_mut().take() {
+            id.remove();
+        }
+    });
+    scroller.add_controller(motion);
 }
 
 /// Show a machine's tab: switch to its running session, retrying one whose
@@ -1055,13 +1222,121 @@ fn forget_machine(ui: &Rc<App>, name: &str) {
     refresh_tabs(ui);
 }
 
-/// Move the dragged tab next to the one it was dropped on. Only remembered
-/// machines have a place to keep.
-fn move_tab(ui: &Rc<App>, dragged: &str, target: &str, after: bool) {
-    let mut config = Config::load(&ui.config_path);
-    if config.move_machine(dragged, target, after) {
-        save_config(ui, &config);
-        refresh_tabs(ui);
+/// While a tab is dragged over the strip, its outline moves to where it
+/// would drop and the other tabs make room; a drop keeps that order. The
+/// strip can scroll under a still pointer, at its edges, so a scroll places
+/// the outline again, and so does the drop itself.
+fn install_tab_drop(ui: &Rc<App>) {
+    let Some(strip) = ui
+        .tabs
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+    else {
+        return;
+    };
+    // Where the pointer last was over the strip, while a drag is over it.
+    let pointer = Rc::new(Cell::new(None::<f64>));
+    let place = {
+        let (ui, strip) = (Rc::downgrade(ui), strip.downgrade());
+        move |x: f64| {
+            let (Some(ui), Some(strip)) = (ui.upgrade(), strip.upgrade()) else {
+                return false;
+            };
+            let Some(dragged) = ui.dragged_tab.borrow().clone() else {
+                return false;
+            };
+            place_dragged_tab(&ui.tabs, &dragged, strip.upcast_ref(), x);
+            true
+        }
+    };
+    let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+    {
+        let (pointer, place) = (pointer.clone(), place.clone());
+        drop.connect_motion(move |_, x, _| {
+            pointer.set(Some(x));
+            if place(x) {
+                gdk::DragAction::MOVE
+            } else {
+                gdk::DragAction::empty()
+            }
+        });
+    }
+    {
+        let pointer = pointer.clone();
+        drop.connect_leave(move |_| pointer.set(None));
+    }
+    {
+        let (pointer, place) = (pointer.clone(), place.clone());
+        strip.hadjustment().connect_value_changed(move |_| {
+            if let Some(x) = pointer.get() {
+                place(x);
+            }
+        });
+    }
+    {
+        let ui = Rc::downgrade(ui);
+        drop.connect_drop(move |_, _, x, _| {
+            pointer.set(None);
+            let Some(ui) = ui.upgrade() else {
+                return false;
+            };
+            if !place(x) {
+                return false;
+            }
+            // Move only the dragged machine, next to its new neighbour in
+            // the config as it is now, so an order changed meanwhile in
+            // another window is kept.
+            let Some(dragged) = ui.dragged_tab.borrow().clone() else {
+                return false;
+            };
+            let name = dragged.widget_name();
+            let (target, after) = match (dragged.prev_sibling(), dragged.next_sibling()) {
+                (Some(prev), _) => (prev.widget_name(), true),
+                (None, Some(next)) => (next.widget_name(), false),
+                (None, None) => return true,
+            };
+            let mut config = Config::load(&ui.config_path);
+            if config.move_machine(&name, &target, after) {
+                save_config(&ui, &config);
+            }
+            true
+        });
+    }
+    strip.add_controller(drop);
+}
+
+/// Put the dragged tab after the last other tab whose middle is before `x`
+/// (left of it, or right of it in a right-to-left layout), measured in
+/// `strip`, or first. Measuring against the others, never
+/// the outline, keeps it from flipping back and forth under the pointer.
+fn place_dragged_tab(tabs: &gtk::Box, dragged: &gtk::Widget, strip: &gtk::Widget, x: f64) {
+    let rtl = tabs.direction() == gtk::TextDirection::Rtl;
+    let mut after = None;
+    let mut child = tabs.first_child();
+    while let Some(tab) = child {
+        child = tab.next_sibling();
+        if &tab == dragged {
+            continue;
+        }
+        // Unsaved tabs come last and keep their places.
+        if tab.has_css_class("unsaved") {
+            break;
+        }
+        let past = tab.compute_bounds(strip).is_some_and(|b| {
+            let middle = (b.x() + b.width() / 2.0) as f64;
+            if rtl {
+                x <= middle
+            } else {
+                x >= middle
+            }
+        });
+        if !past {
+            break;
+        }
+        after = Some(tab);
+    }
+    if dragged.prev_sibling() != after {
+        tabs.reorder_child_after(dragged, after.as_ref());
     }
 }
 
@@ -2745,6 +3020,33 @@ mod tests {
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // first tap forwarded
         assert!(hk.matches(gdk::Key::Escape, none, None, &lt)); // quick second releases
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // counter reset
+    }
+}
+
+#[cfg(test)]
+mod autoscroll_tests {
+    use super::{autoscroll_velocity, AUTOSCROLL_EDGE, AUTOSCROLL_SPEED};
+
+    #[test]
+    fn still_away_from_the_edges() {
+        assert_eq!(autoscroll_velocity(200.0, 400.0), 0.0);
+        assert_eq!(autoscroll_velocity(AUTOSCROLL_EDGE, 400.0), 0.0);
+    }
+
+    #[test]
+    fn faster_toward_each_edge() {
+        assert_eq!(autoscroll_velocity(0.0, 400.0), -AUTOSCROLL_SPEED);
+        assert_eq!(autoscroll_velocity(400.0, 400.0), AUTOSCROLL_SPEED);
+        let near = autoscroll_velocity(AUTOSCROLL_EDGE / 2.0, 400.0);
+        assert!(near < 0.0 && near > -AUTOSCROLL_SPEED);
+        assert!(autoscroll_velocity(390.0, 400.0) > autoscroll_velocity(370.0, 400.0));
+    }
+
+    #[test]
+    fn a_narrow_strip_splits_into_two_halves() {
+        assert!(autoscroll_velocity(10.0, 40.0) < 0.0);
+        assert!(autoscroll_velocity(30.0, 40.0) > 0.0);
+        assert_eq!(autoscroll_velocity(5.0, 0.0), 0.0);
     }
 }
 
