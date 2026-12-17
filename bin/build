@@ -2,4 +2,52 @@
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
+
+# A rustup toolchain lives here; a shell that never sourced its env misses
+# it. A cargo already on PATH is the one chosen, so it stays.
+if ! command -v cargo >/dev/null 2>&1 && [ -d "$HOME/.cargo/bin" ]; then
+  PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+# A full build installs what it needs and is missing: Rust, the C toolchain
+# for the vendored OpenH264, pkg-config, and the headers of the libraries
+# gliff links against (Arch ships them with the libraries). Everything present
+# means nothing to do, which is always the case under makepkg. A build with
+# arguments, such as -p for one crate, only runs cargo.
+if [ $# -eq 0 ] && command -v pacman >/dev/null 2>&1; then
+  need="gcc pkgconf gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libxkbcommon wayland dbus vulkan-icd-loader"
+  if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
+    need="rust $need"
+  fi
+  # pacman -T prints the dependencies that are not satisfied, exiting 127
+  # for them and otherwise only when pacman itself failed. Names with
+  # versions resolve to the package that provides them.
+  # shellcheck disable=SC2086
+  missing="$(pacman -T $need)" || [ $? -eq 127 ] || exit 1
+  missing="$(printf '%s' "$missing" | sed 's/[<>=].*//' | tr '\n' ' ')"
+  if [ -n "$missing" ]; then
+    if [ ! -t 0 ]; then
+      # Without a terminal, as from the launcher, sudo cannot ask.
+      echo "Missing build dependencies; install them with:" >&2
+      echo "  sudo pacman -S --needed $missing" >&2
+      exit 1
+    fi
+    echo "Installing build dependencies: $missing"
+    # shellcheck disable=SC2086
+    sudo pacman -S --needed --noconfirm $missing
+  fi
+fi
+
+# For a full build, a rustup with no default toolchain gets stable, when no
+# cargo runs. A default already chosen is left alone, even one that is broken.
+if [ $# -eq 0 ] && ! cargo --version >/dev/null 2>&1 &&
+  command -v rustup >/dev/null 2>&1 && ! rustup default >/dev/null 2>&1; then
+  rustup default stable
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo not found: install Rust (https://rustup.rs) and run bin/build again." >&2
+  exit 1
+fi
+
 cargo build --release --locked "$@"

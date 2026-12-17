@@ -11,7 +11,10 @@ bin/build
 ```
 
 `bin/build` runs `cargo build --release --locked`, and the binaries land in
-`target/release/`. For a launcher entry that rebuilds this checkout when
+`target/release/`. On Arch, run without arguments, it first installs
+whatever the build is missing with pacman (Rust, pkgconf, and the libraries
+below); without a terminal, as from the launcher, it prints the `pacman`
+command instead. For a launcher entry that rebuilds this checkout when
 opened, run `bin/install-dev` and choose **Gliff (Development)**; build
 failures raise a notification and are logged to `target/dev-build.log`. The
 remote end of an SSH session still runs the `gliff-server` installed there.
