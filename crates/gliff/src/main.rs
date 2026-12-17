@@ -521,13 +521,9 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     }
 
     window.present();
-    // Reconnect the machines that were connected when the window last
-    // closed, then any named on the command line, which is shown first.
-    let config = Config::load(&ui.config_path);
+    // Remembered machines wait as tabs until one is clicked; only those
+    // named on the command line connect at once, the first one shown.
     let from_cli = endpoints_from_cli(cli);
-    for machine in &config.open {
-        open_session(&ui, ssh_endpoint(cli, machine));
-    }
     for endpoint in from_cli.iter().cloned() {
         if find_session(&ui, machine_name(&endpoint)).is_none() {
             open_session(&ui, endpoint);
@@ -538,16 +534,14 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     show_address_bar(&ui, false);
     let first = from_cli
         .first()
-        .map(|e| machine_name(e).to_string())
-        .or(config.shown)
-        .and_then(|name| find_session(&ui, &name))
+        .and_then(|e| find_session(&ui, machine_name(e)))
         .or_else(|| ui.sessions.borrow().first().cloned());
     match first {
         Some(first) => show_session(&ui, &first),
         None if ui.tabs.first_child().is_none() => {
             entry.grab_focus();
         }
-        None => {}
+        None => show_nothing(&ui),
     }
 }
 
@@ -989,11 +983,6 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
             ui.cli.no_clipboard,
             ui.local_clipboard.borrow().as_ref(),
         );
-        if matches!(s.endpoint, Endpoint::Ssh(_)) {
-            let mut config = Config::load(&ui.config_path);
-            config.shown = Some(s.name.clone());
-            save_config(ui, &config);
-        }
     }
     ui.window.set_title(Some(&window_title(&s.endpoint)));
     show_status(ui, &s.status.borrow());
@@ -1041,12 +1030,6 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     s.input_tx.borrow_mut().take();
     ui.transfers.clear_connection(s.conn.get());
     s.last_frame.borrow_mut().take();
-    // A machine stopped by hand stays stopped when the window reopens.
-    if matches!(s.endpoint, Endpoint::Ssh(_)) {
-        let mut config = Config::load(&ui.config_path);
-        config.set_open(&s.name, false);
-        save_config(ui, &config);
-    }
     let names = tab_names(ui);
     ui.sessions.borrow_mut().retain(|o| !Rc::ptr_eq(o, &s));
     if !was_active {
@@ -1197,7 +1180,6 @@ fn remember_machine(ui: &Rc<App>, s: &Session) {
     }
     let mut config = Config::load(&ui.config_path);
     config.remember(&s.name);
-    config.set_open(&s.name, true);
     save_config(ui, &config);
     refresh_tabs(ui);
 }
