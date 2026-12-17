@@ -1212,32 +1212,64 @@ fn forget_machine(ui: &Rc<App>, name: &str) {
 }
 
 /// While a tab is dragged over the strip, its outline moves to where it
-/// would drop and the other tabs make room; a drop keeps that order.
+/// would drop and the other tabs make room; a drop keeps that order. The
+/// strip can scroll under a still pointer, at its edges, so a scroll places
+/// the outline again, and so does the drop itself.
 fn install_tab_drop(ui: &Rc<App>) {
-    let Some(strip) = ui.tabs.ancestor(gtk::ScrolledWindow::static_type()) else {
+    let Some(strip) = ui
+        .tabs
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+    else {
         return;
+    };
+    // Where the pointer last was over the strip, while a drag is over it.
+    let pointer = Rc::new(Cell::new(None::<f64>));
+    let place = {
+        let (ui, strip) = (Rc::downgrade(ui), strip.downgrade());
+        move |x: f64| {
+            let (Some(ui), Some(strip)) = (ui.upgrade(), strip.upgrade()) else {
+                return false;
+            };
+            let Some(dragged) = ui.dragged_tab.borrow().clone() else {
+                return false;
+            };
+            place_dragged_tab(&ui.tabs, &dragged, strip.upcast_ref(), x);
+            true
+        }
     };
     let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
     {
-        let ui = Rc::downgrade(ui);
-        drop.connect_motion(move |target, x, _| {
-            let (Some(ui), Some(strip)) = (ui.upgrade(), target.widget()) else {
-                return gdk::DragAction::empty();
-            };
-            let Some(dragged) = ui.dragged_tab.borrow().clone() else {
-                return gdk::DragAction::empty();
-            };
-            place_dragged_tab(&ui.tabs, &dragged, &strip, x);
-            gdk::DragAction::MOVE
+        let (pointer, place) = (pointer.clone(), place.clone());
+        drop.connect_motion(move |_, x, _| {
+            pointer.set(Some(x));
+            if place(x) {
+                gdk::DragAction::MOVE
+            } else {
+                gdk::DragAction::empty()
+            }
+        });
+    }
+    {
+        let pointer = pointer.clone();
+        drop.connect_leave(move |_| pointer.set(None));
+    }
+    {
+        let (pointer, place) = (pointer.clone(), place.clone());
+        strip.hadjustment().connect_value_changed(move |_| {
+            if let Some(x) = pointer.get() {
+                place(x);
+            }
         });
     }
     {
         let ui = Rc::downgrade(ui);
-        drop.connect_drop(move |_, _, _, _| {
+        drop.connect_drop(move |_, _, x, _| {
+            pointer.set(None);
             let Some(ui) = ui.upgrade() else {
                 return false;
             };
-            if ui.dragged_tab.borrow().is_none() {
+            if !place(x) {
                 return false;
             }
             let mut order = Vec::new();
