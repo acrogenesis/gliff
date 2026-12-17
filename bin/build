@@ -3,8 +3,9 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 
-# A rustup toolchain lives here; a shell that never sourced its env misses it.
-if [ -d "$HOME/.cargo/bin" ]; then
+# A rustup toolchain lives here; a shell that never sourced its env misses
+# it. A cargo already on PATH is the one chosen, so it stays.
+if ! command -v cargo >/dev/null 2>&1 && [ -d "$HOME/.cargo/bin" ]; then
   PATH="$HOME/.cargo/bin:$PATH"
 fi
 
