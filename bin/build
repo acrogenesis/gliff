@@ -19,10 +19,12 @@ if [ $# -eq 0 ] && command -v pacman >/dev/null 2>&1; then
   if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
     need="rust $need"
   fi
-  # pacman -T prints the dependencies that are not satisfied; names with
+  # pacman -T prints the dependencies that are not satisfied, exiting 127
+  # for them and otherwise only when pacman itself failed. Names with
   # versions resolve to the package that provides them.
   # shellcheck disable=SC2086
-  missing="$(pacman -T $need | sed 's/[<>=].*//' | tr '\n' ' ' || true)"
+  missing="$(pacman -T $need)" || [ $? -eq 127 ] || exit 1
+  missing="$(printf '%s' "$missing" | sed 's/[<>=].*//' | tr '\n' ' ')"
   if [ -n "$missing" ]; then
     if [ ! -t 0 ]; then
       # Without a terminal, as from the launcher, sudo cannot ask.
@@ -36,10 +38,10 @@ if [ $# -eq 0 ] && command -v pacman >/dev/null 2>&1; then
   fi
 fi
 
-# A rustup with no default toolchain gets stable, when no cargo runs. A
-# default already chosen is left alone, even one that is broken.
-if ! cargo --version >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1 &&
-  ! rustup default >/dev/null 2>&1; then
+# For a full build, a rustup with no default toolchain gets stable, when no
+# cargo runs. A default already chosen is left alone, even one that is broken.
+if [ $# -eq 0 ] && ! cargo --version >/dev/null 2>&1 &&
+  command -v rustup >/dev/null 2>&1 && ! rustup default >/dev/null 2>&1; then
   rustup default stable
 fi
 
