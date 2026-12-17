@@ -947,28 +947,41 @@ fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
         .actions(gdk::DragAction::MOVE)
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
-    // Whether the current press is a click: not on the action button, and
-    // no drag started or the press was cancelled.
-    let clicking = Rc::new(Cell::new(false));
+    // Where the current press began, while it may still be a click: not on
+    // the action button, not moved past the drag threshold, not cancelled.
+    // A quick or refused drag is no click either.
+    let press = Rc::new(Cell::new(None::<(f64, f64)>));
     {
-        let (action, clicking) = (action.clone(), clicking.clone());
+        let (action, press) = (action.clone(), press.clone());
         drag.connect_begin(move |source, sequence| {
-            let on_action = source.point(sequence).is_some_and(|(x, y)| {
-                source
+            let point = source.point(sequence).filter(|&(x, y)| {
+                !source
                     .widget()
                     .and_then(|tab| tab.pick(x, y, gtk::PickFlags::DEFAULT))
                     .is_some_and(|w| w == action || w.is_ancestor(&action))
             });
-            clicking.set(!on_action);
-            if !on_action {
+            press.set(point);
+            if point.is_some() {
                 source.set_state(gtk::EventSequenceState::Claimed);
             }
         });
     }
     {
-        let (ui, clicking) = (ui.clone(), clicking.clone());
+        let press = press.clone();
+        drag.connect_update(move |source, sequence| {
+            let (Some((x0, y0)), Some((x, y)), Some(tab)) =
+                (press.get(), source.point(sequence), source.widget())
+            else {
+                return;
+            };
+            if tab.drag_check_threshold(x0 as i32, y0 as i32, x as i32, y as i32) {
+                press.set(None);
+            }
+        });
+    }
+    {
+        let ui = ui.clone();
         drag.connect_drag_begin(move |source, _| {
-            clicking.set(false);
             if let Some(tab) = source.widget() {
                 tab.add_css_class("dragging");
                 ui.dragged_tab.replace(Some(tab));
@@ -986,14 +999,14 @@ fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
         });
     }
     {
-        let clicking = clicking.clone();
-        drag.connect_cancel(move |_, _| clicking.set(false));
+        let press = press.clone();
+        drag.connect_cancel(move |_, _| press.set(None));
     }
     {
         let ui = ui.clone();
         let name = name.to_string();
         drag.connect_end(move |_, _| {
-            if clicking.replace(false) {
+            if press.take().is_some() {
                 let (ui, name) = (ui.clone(), name.clone());
                 glib::idle_add_local_once(move || select_tab(&ui, &name));
             }
@@ -1287,14 +1300,20 @@ fn install_tab_drop(ui: &Rc<App>) {
             if !place(x) {
                 return false;
             }
-            let mut order = Vec::new();
-            let mut child = ui.tabs.first_child();
-            while let Some(tab) = child {
-                order.push(tab.widget_name().to_string());
-                child = tab.next_sibling();
-            }
+            // Move only the dragged machine, next to its new neighbour in
+            // the config as it is now, so an order changed meanwhile in
+            // another window is kept.
+            let Some(dragged) = ui.dragged_tab.borrow().clone() else {
+                return false;
+            };
+            let name = dragged.widget_name();
+            let (target, after) = match (dragged.prev_sibling(), dragged.next_sibling()) {
+                (Some(prev), _) => (prev.widget_name(), true),
+                (None, Some(next)) => (next.widget_name(), false),
+                (None, None) => return true,
+            };
             let mut config = Config::load(&ui.config_path);
-            if config.set_order(&order) {
+            if config.move_machine(&name, &target, after) {
                 save_config(&ui, &config);
             }
             true

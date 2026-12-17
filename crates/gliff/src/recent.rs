@@ -98,17 +98,19 @@ impl Config {
         }
     }
 
-    /// Put the machines in the order they appear in `order`, as the tabs
-    /// were dragged. Names that are not remembered are skipped, and a
-    /// machine missing from `order` keeps its place after the rest. False
-    /// when nothing moved.
-    pub fn set_order(&mut self, order: &[String]) -> bool {
-        let rank = |m: &String| order.iter().position(|o| o == m).unwrap_or(usize::MAX);
-        let mut sorted = self.machines.clone();
-        sorted.sort_by_key(rank);
-        let changed = sorted != self.machines;
-        self.machines = sorted;
-        changed
+    /// Move `machine` to just before `target`, or just after it with
+    /// `after`. False when either is not in the list, or they are the same.
+    pub fn move_machine(&mut self, machine: &str, target: &str, after: bool) -> bool {
+        if machine == target || !self.machines.iter().any(|m| m == target) {
+            return false;
+        }
+        let Some(from) = self.machines.iter().position(|m| m == machine) else {
+            return false;
+        };
+        let moved = self.machines.remove(from);
+        let to = self.machines.iter().position(|m| m == target).unwrap() + usize::from(after);
+        self.machines.insert(to, moved);
+        true
     }
 }
 
@@ -175,18 +177,28 @@ mod tests {
     }
 
     #[test]
-    fn set_order_follows_the_tabs() {
+    fn move_machine_places_before_or_after_the_target() {
         let mut c = Config::default();
         for m in ["a", "b", "c", "d"] {
             c.remember(m);
         }
-        let order = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        assert!(c.set_order(&order(&["b", "a", "x", "d", "c"])));
-        assert_eq!(c.machines, vec!["b", "a", "d", "c"]);
-        assert!(!c.set_order(&order(&["b", "a", "d", "c"])));
-        // A machine the tabs did not list stays, after the rest.
-        assert!(c.set_order(&order(&["c", "a"])));
-        assert_eq!(c.machines, vec!["c", "a", "b", "d"]);
+        assert!(c.move_machine("d", "b", false));
+        assert_eq!(c.machines, vec!["a", "d", "b", "c"]);
+        assert!(c.move_machine("a", "c", true));
+        assert_eq!(c.machines, vec!["d", "b", "c", "a"]);
+        assert!(c.move_machine("a", "d", false));
+        assert_eq!(c.machines, vec!["a", "d", "b", "c"]);
+    }
+
+    #[test]
+    fn move_machine_ignores_unknown_and_self() {
+        let mut c = Config::default();
+        c.remember("a");
+        c.remember("b");
+        assert!(!c.move_machine("a", "a", true));
+        assert!(!c.move_machine("x", "a", false));
+        assert!(!c.move_machine("a", "x", false));
+        assert_eq!(c.machines, vec!["a", "b"]);
     }
 
     #[test]
