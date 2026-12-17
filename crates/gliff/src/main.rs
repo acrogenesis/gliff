@@ -820,8 +820,10 @@ fn refresh_tabs(ui: &Rc<App>) {
     while let Some(tab) = ui.tabs.first_child() {
         ui.tabs.remove(&tab);
     }
+    let saved = Config::load(&ui.config_path).machines;
     for name in tab_names(ui) {
-        ui.tabs.append(&machine_tab(ui, &name));
+        ui.tabs
+            .append(&machine_tab(ui, &name, saved.contains(&name)));
     }
     // An empty scroller still claims its minimum width, which would push
     // the address bar away from where the first tab starts.
@@ -835,9 +837,11 @@ fn refresh_tabs(ui: &Rc<App>) {
 }
 
 /// A machine's tab: its name, which shows that machine, and a button that
-/// appears on hover: stop for a running session, forget for the rest. Tabs
-/// can be dragged into a new order.
-fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
+/// appears on hover: stop for a running session, forget for the rest. A
+/// tab `saved` in the config can be dragged into a new order; the others,
+/// such as a first connection still pending, stay after those, as the order
+/// kept has no place for them.
+fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
     let session = find_session(ui, name);
     let running = session.is_some();
     // The name is a plain label and the whole tab takes the click, so no
@@ -885,6 +889,9 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         .build();
     if session.as_ref().is_some_and(|s| is_active(ui, s)) {
         tab.add_css_class("active");
+    }
+    if !saved {
+        tab.add_css_class("unsaved");
     }
     tab.append(&label);
     tab.append(&action);
@@ -995,6 +1002,9 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     {
         let name = name.to_string();
         drag.connect_prepare(move |source, x, y| {
+            if !saved {
+                return None;
+            }
             // A still image: the tab itself turns into the outline.
             if let Some(icon) = source
                 .widget()
@@ -1305,6 +1315,10 @@ fn place_dragged_tab(tabs: &gtk::Box, dragged: &gtk::Widget, strip: &gtk::Widget
         child = tab.next_sibling();
         if &tab == dragged {
             continue;
+        }
+        // Unsaved tabs come last and keep their places.
+        if tab.has_css_class("unsaved") {
+            break;
         }
         let past = tab.compute_bounds(strip).is_some_and(|b| {
             let middle = (b.x() + b.width() / 2.0) as f64;
