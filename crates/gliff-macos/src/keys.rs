@@ -90,7 +90,7 @@ const KEYS: &[(u16, u32)] = &[
     (101, 67),
     (103, 87), // F11
     (105, 99),
-    (106, 183),
+    (106, 186), // F16
     (107, 70),
     (109, 68), // F10
     (111, 88), // F12
@@ -125,8 +125,8 @@ mod tests {
 
     #[test]
     fn function_keys_use_their_evdev_codes_in_both_directions() {
-        // Apple kVK_F10, kVK_F11, kVK_F12 and kVK_F17 → Linux KEY_F*.
-        for (apple, linux) in [(109, 68), (103, 87), (111, 88), (64, 187)] {
+        // Apple kVK_F10, kVK_F11, kVK_F12, kVK_F16 and kVK_F17 → Linux KEY_F*.
+        for (apple, linux) in [(109, 68), (103, 87), (111, 88), (106, 186), (64, 187)] {
             assert_eq!(evdev(apple), Some(linux));
             assert_eq!(mac(linux), Some(apple));
         }
