@@ -187,12 +187,15 @@ where
     // input or starting the established session's heartbeat and deadlines.
     let mut first = match transport {
         Transport::Ssh => {
+            // Deliver setup failures through the same channel as read errors
+            // so a connection from the picker gets a visible error window.
             let reply = tokio::time::timeout(SSH_SETUP_TIMEOUT, async {
                 writer.write_msg(&hello).await?;
                 reader.read_msg::<ServerMsg>().await
             })
             .await
-            .context("SSH connection timed out")?;
+            .context("SSH connection timed out")
+            .and_then(|reply| reply.map_err(Into::into));
             Some(reply)
         }
         Transport::Tcp => {
@@ -736,6 +739,22 @@ mod tests {
                     assert_eq!(started.elapsed(), Duration::from_secs(50));
                 }
                 Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_ssh_setup_reports_the_connection_deadline() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (client, _peer) = tokio::io::duplex(16);
+                let (rd, wr) = tokio::io::split(client);
+                let started = tokio::time::Instant::now();
+                let error = session(rd, wr, "office", Some(1), Transport::Ssh)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("SSH connection timed out"));
+                assert_eq!(started.elapsed(), SSH_SETUP_TIMEOUT);
             })
             .await
     }
