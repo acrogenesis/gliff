@@ -92,6 +92,7 @@ pub enum ClipboardMsg {
     /// identifies this offer; requests must echo it.
     Offer {
         serial: u32,
+        seen_server: Option<u32>,
         mime_types: Vec<String>,
         files: Vec<ClipboardFile>,
     },

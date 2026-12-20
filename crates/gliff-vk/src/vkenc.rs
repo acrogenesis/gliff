@@ -629,6 +629,7 @@ impl VkH264Encoder {
             (efns.cmd_encode_video_khr)(cmd, &info);
             dev.cmd_end_query(cmd, self.query_pool, 0);
             (qfns.cmd_end_video_coding_khr)(cmd, &vk::VideoEndCodingInfoKHR::default());
+            self.bitstream.record_host_read(cmd);
             dev.end_command_buffer(cmd)
                 .map_err(|e| step_error("record the encode", e))?;
 

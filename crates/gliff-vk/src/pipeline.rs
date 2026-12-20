@@ -182,6 +182,7 @@ impl Encoder {
     }
 
     pub fn new(gpu: &Arc<Gpu>, settings: EncoderSettings, dual: bool) -> Result<Self> {
+        check_even_size(settings.width, settings.height)?;
         let main = Stream::new(gpu, &settings, 0)?;
         let aux = if dual {
             Some(Stream::new(gpu, &settings, 1)?)
@@ -663,18 +664,7 @@ impl DecodeStream {
                 .dec
                 .surfaces()
                 .iter()
-                .map(|s| {
-                    let desc = s.export()?;
-                    match Image::import_nv12_planes(&self.gpu, &desc) {
-                        Ok(img) => Ok(img),
-                        Err(e) => {
-                            if desc.objects.len() == 2 && desc.planes.len() == 2 {
-                                tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
-                            }
-                            Image::import_nv12(&self.gpu, &desc, false)
-                        }
-                    }
-                })
+                .map(|s| import_decoded(&self.gpu, &s.export()?))
                 .collect::<Result<Vec<_>>>()?;
             self.generation = self.dec.generation();
         }
@@ -688,6 +678,41 @@ impl DecodeStream {
     fn last_image(&self) -> Option<&Image> {
         self.dec.last_output().and_then(|i| self.images.get(i))
     }
+}
+
+/// H.264 crops 4:2:0 pictures in two-pixel steps, so an odd side would be
+/// encoded one pixel larger than asked. Refuse it, as the CPU tier does.
+fn check_even_size(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(Error::Unsupported(format!(
+            "{width}x{height} is not an even, non-zero size"
+        )));
+    }
+    Ok(())
+}
+
+/// Import a decoder surface as each plane's own image, or else as one NV12
+/// image.
+fn import_decoded(gpu: &Arc<Gpu>, desc: &gliff_va::PrimeDescriptor) -> Result<Image> {
+    Image::import_nv12_planes(gpu, desc).or_else(|e| {
+        if desc.objects.len() == 2 && desc.planes.len() == 2 {
+            tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
+        }
+        Image::import_nv12(gpu, desc, false)
+    })
+}
+
+/// Import a decoder surface the way `Decoder` does, and return its modifier.
+/// A VA-API decoder on one GPU can hand over surfaces that Vulkan on another
+/// cannot import, so every decode fails.
+///
+/// # Errors
+/// When VA-API cannot create or export the surface, or Vulkan cannot import it.
+pub fn decode_import_supported(gpu: &Arc<Gpu>) -> Result<u64> {
+    let surface = gliff_va::Surface::new_nv12(&gpu.va, 640, 368, gliff_va::UsageHint::Decoder)?;
+    let desc = surface.export()?;
+    import_decoded(gpu, &desc)?;
+    Ok(desc.modifier)
 }
 
 /// A decoded picture of `extent` must hold every pixel of the `stream` size
@@ -903,6 +928,15 @@ mod tests {
         let recovered = keyframe(&mut full, 640, 480).main;
         let pixels = decoder.decode_to_bgra(&recovered, &[]).unwrap();
         assert_eq!(pixels.map(|p| p.len()), Some(640 * 480 * 4));
+    }
+
+    #[test]
+    fn the_encoder_takes_only_even_sizes() {
+        assert!(check_even_size(1058, 596).is_ok());
+        assert!(check_even_size(2, 2).is_ok());
+        for (w, h) in [(1058, 595), (1059, 596), (0, 360), (640, 0)] {
+            assert!(check_even_size(w, h).is_err(), "{w}x{h}");
+        }
     }
 
     #[test]

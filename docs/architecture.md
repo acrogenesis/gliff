@@ -116,6 +116,15 @@ Every crate with `unsafe` documents the safety requirements at each block.
   break those rules cannot absorb; the rules are at the top of
   `crates/gliff-proto/src/msg.rs`.
 
+- **Ending a session.** A dropped link or a `ServerMsg::Error` such as
+  `ERROR_SETUP` (256) makes the client reconnect; codes 1 to 255 mean the
+  two ends cannot work together, so it stops. SIGTERM or SIGINT on
+  `gliff-server` sends `ERROR_ENDED_BY_HOST` (257), waits up to 500 ms for
+  it to be written, tears the session down in order (held keys released, a
+  headless output removed) and exits 0. The client then leaves that tab
+  disconnected until it is clicked. Clients that predate code 257 reconnect
+  as they would after any other error.
+
 - **Why not UDP.** Measured on 2026-09-14 between two Wi-Fi machines over
   Tailscale's direct path (MTU 1280, 330-380 Mbit/s of SSH throughput, RTT
   3-12 ms with contention spikes): a 1856x1238 Dual420 mirror ran at 58 fps
@@ -291,7 +300,14 @@ Every crate with `unsafe` documents the safety requirements at each block.
   button over the video; the server, which has no window, posts a desktop
   notification with a progress bar and a Cancel action over
   `org.freedesktop.Notifications`. Cancel drops the fetch, which sends
-  `Abort`. A failed paste is always reported, however short.
+  `Abort`. A failed paste is always reported, however short, except in
+  two cases that end as cancelled: an `Abort` from the peer before any data
+  reached the sink, which is nearly always a refusal of an offer replaced or
+  withdrawn under the request (such as one a clipboard history reads as it
+  changes), and a pasting application that closed its pipe (for example a
+  clipboard watcher that timed out). Cancelled is reported only for a job
+  already on screen, so a prompt one raises nothing. An `Abort` after data
+  still fails, since the paste is truncated.
 
 ## Measurements
 

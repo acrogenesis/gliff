@@ -3,9 +3,10 @@
 gliff runs its pixel work in Vulkan compute and its H.264 codec through
 VA-API, with a CPU fallback (OpenH264 in `gliff-sw`) for machines without
 the codec: in the default `--video gpu` mode a failed device open, a VA-API
-driver without H.264 High encode (or decode, on the client), a failure to
-create the encoder, or a failed first encode drops to the CPU tier with a
-log line, and `--video cpu` / `GLIFF_VIDEO=cpu` forces it. Driver behaviour
+driver without H.264 High encode (or decode, on the client), decoded
+surfaces Vulkan cannot import (on the client), a failure to create the
+encoder, or a failed first encode drops to the CPU tier with a log line,
+and `--video cpu` / `GLIFF_VIDEO=cpu` forces it. Driver behaviour
 differs, so this file records what we have found and where more testing is
 needed. The detailed findings come from AMD:
 
@@ -98,7 +99,11 @@ that probe order, when a new generation fails:
 - **Packed headers.** iHD requires them and gliff always supplies them.
 - **The hand-off.** iHD exports NV12 with a Y-tiled or Tile4 modifier; ANV
   must import it with STORAGE for the direct path, else the copy path runs.
-  `gliff-probe surfaces` reports both.
+  `gliff-probe surfaces` reports both. On iHD it reads the surface back with
+  `vaDeriveImage`: on Panther Lake (xe, iHD 26.3.5) `vaGetImage` and
+  `vaPutImage` put the chroma plane 16 rows off the exported layout whenever
+  the height rounded up to 16 is not a multiple of 32 (such as 360, 720 and
+  900). Streaming uses neither.
 - **Slice data offset.** iHD reads `slice_data_bit_offset`; the value follows
   ffmpeg's convention (NAL header bits plus the unescaped header bits).
 - **Coded buffer status.** `VA_CODED_BUF_STATUS_*` bits are logged; a
@@ -208,7 +213,9 @@ installed compositor.
   dmabuf import passes the modifier through, but only linear has been run.
 - Multiple GPUs / non-renderD128 nodes: `--render-node` matches the DRM
   device number to the Vulkan physical device and opens the VA display on
-  the same node, untested with two GPUs.
+  the same node, untested with two GPUs. One mix is known: Vulkan on an
+  Intel iGPU with `LIBVA_DRIVER_NAME=nvidia` refuses the NVDEC surfaces'
+  modifier, so the client decodes on the CPU and `gliff-probe gpu` says so.
 
 ## OpenH264 (the CPU tier)
 
@@ -273,7 +280,8 @@ images arrive.
 
 ## Hyprland with the Lua config (Omarchy)
 
-`hyprctl keyword` is rejected (`keyword can't work with non-legacy parsers`).
+`hyprctl keyword` is rejected (`keyword can't work with non-legacy parsers`;
+Hyprland 0.57 answers `unknown request`).
 `hypr-ipc` falls back to `eval hl.monitor({ output = ..., mode = ...,
 position = "auto", scale = ... })`, which applies at runtime. `output create
 headless` and `output remove` are hyprctl commands and work with both config

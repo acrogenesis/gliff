@@ -26,6 +26,7 @@ hypr-capture.workspace = true
 hypr-input.workspace = true
 hypr-ipc.workspace = true
 hypr-wl.workspace = true
+rustix.workspace = true
 dbus = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]

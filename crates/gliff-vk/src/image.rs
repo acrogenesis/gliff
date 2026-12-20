@@ -1063,6 +1063,7 @@ impl Image {
                 &regions,
             )
         };
+        buf.record_host_read(cmd);
     }
 }
 
@@ -1183,13 +1184,26 @@ impl HostBuffer {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len()) };
     }
 
+    /// Record, after the GPU writes this buffer, what makes them visible to
+    /// `read` once the fence has signalled: a fence alone does not.
+    pub(crate) fn record_host_read(&self, cmd: vk::CommandBuffer) {
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        let dep = vk::DependencyInfo::default().memory_barriers(&barrier);
+        // SAFETY: recording into a command buffer in the recording state.
+        unsafe { self.gpu.device.cmd_pipeline_barrier2(cmd, &dep) };
+    }
+
     pub fn read(&self, offset: usize, len: usize) -> Vec<u8> {
         assert!(
             offset <= self.size && len <= self.size - offset,
             "read past the buffer"
         );
         // SAFETY: in bounds of a live host-coherent mapping; the GPU work
-        // that wrote it has completed (caller waited on its fence).
+        // that wrote it recorded `record_host_read` and its fence has signalled.
         unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len).to_vec() }
     }
 }

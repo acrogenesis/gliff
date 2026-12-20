@@ -175,22 +175,32 @@ impl Surface {
     /// Copy the pixels out through the driver: Y plane then packed UV, each
     /// tightly packed at the surface size.
     pub fn read_nv12(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut image = self.new_image()?;
-        // SAFETY: the image was created for this surface size; the mapped
-        // pointer is only read while mapped.
+        // iHD's vaGetImage misplaces the chroma plane by 16 rows at some heights
+        // on Panther Lake; its derived image agrees with the export and the encoder.
+        let mut image = if self.display.vendor.contains("iHD") {
+            self.derive_image()?
+        } else {
+            let image = self.new_image()?;
+            // SAFETY: the image was created for this surface size.
+            unsafe {
+                check(
+                    va::vaGetImage(
+                        self.display.raw(),
+                        self.id,
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                        image.id.image_id,
+                    ),
+                    "vaGetImage",
+                )?;
+            }
+            image
+        };
+        // SAFETY: the image covers this surface size; the mapped pointer is
+        // only read while mapped.
         let planes = unsafe {
-            check(
-                va::vaGetImage(
-                    self.display.raw(),
-                    self.id,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    image.id.image_id,
-                ),
-                "vaGetImage",
-            )?;
             let mapped = image.map()?;
             let copy = |plane: usize, rows: u32, row_bytes: usize| {
                 let mut out = Vec::with_capacity(rows as usize * row_bytes);
@@ -253,6 +263,25 @@ impl Surface {
                 "vaPutImage",
             )
         }
+    }
+
+    /// The driver's own view of the surface memory (`vaDeriveImage`).
+    fn derive_image(&self) -> Result<VaImage> {
+        // SAFETY: a plain C struct for which all zeroes is valid, filled in
+        // by vaDeriveImage.
+        let mut id: va::VAImage = unsafe { std::mem::zeroed() };
+        // SAFETY: valid display and surface; plain out-parameter.
+        unsafe {
+            check(
+                va::vaDeriveImage(self.display.raw(), self.id, &mut id),
+                "vaDeriveImage",
+            )?;
+        }
+        Ok(VaImage {
+            display: self.display.clone(),
+            id,
+            mapped: false,
+        })
     }
 
     fn new_image(&self) -> Result<VaImage> {
@@ -323,7 +352,7 @@ fn int_attrib(type_: va::VASurfaceAttribType, value: i32) -> va::VASurfaceAttrib
     }
 }
 
-/// A host-visible copy of a surface's pixels (`vaCreateImage`).
+/// A host-visible view of a surface's pixels (`vaCreateImage` or `vaDeriveImage`).
 struct VaImage {
     display: Arc<Display>,
     id: va::VAImage,
@@ -335,7 +364,7 @@ impl VaImage {
     /// The pointer is valid until `unmap` or drop.
     unsafe fn map(&mut self) -> Result<*mut u8> {
         let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: valid buffer id from vaCreateImage.
+        // SAFETY: valid buffer id from vaCreateImage or vaDeriveImage.
         unsafe {
             check(
                 va::vaMapBuffer(self.display.raw(), self.id.buf, &mut ptr),
@@ -360,7 +389,7 @@ impl VaImage {
 impl Drop for VaImage {
     fn drop(&mut self) {
         self.unmap();
-        // SAFETY: the image came from vaCreateImage on this display.
+        // SAFETY: the image came from vaCreateImage or vaDeriveImage on this display.
         unsafe {
             va::vaDestroyImage(self.display.raw(), self.id.image_id);
         }

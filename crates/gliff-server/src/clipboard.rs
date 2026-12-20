@@ -82,9 +82,10 @@ impl Bridge {
         match self.transfers.on_msg(msg, payload) {
             Some(Event::Offer {
                 serial,
+                seen_server,
                 mime_types,
                 files,
-            }) => self.on_remote_offer(serial, mime_types, files),
+            }) => self.on_remote_offer(serial, seen_server, mime_types, files),
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
             None => {}
         }
@@ -98,7 +99,20 @@ impl Bridge {
         }
     }
 
-    fn on_remote_offer(&self, serial: u32, mime_types: Vec<String>, files: Vec<ClipboardFile>) {
+    fn on_remote_offer(
+        &self,
+        serial: u32,
+        seen_server: Option<u32>,
+        mime_types: Vec<String>,
+        files: Vec<ClipboardFile>,
+    ) {
+        // Crossed copies keep the host's: the client made this offer before
+        // ours reached it, and drops its own selection once ours does.
+        if seen_server.is_some_and(|s| s != self.local.borrow().serial)
+            && !self.local.borrow().mime_types.is_empty()
+        {
+            return;
+        }
         let advertise = local_mimes_for_offer(&mime_types, !files.is_empty());
         let previous = std::mem::replace(
             &mut *self.remote.borrow_mut(),
@@ -205,6 +219,7 @@ impl Bridge {
             let _ = transfers
                 .send(ClipboardMsg::Offer {
                     serial: gen as u32,
+                    seen_server: None,
                     mime_types: offered,
                     files: entries,
                 })
@@ -300,5 +315,43 @@ async fn local_files_from_pipe(fd: OwnedFd) -> LocalFiles {
             LocalFiles::default()
         }
         Err(_) => LocalFiles::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gliff_transport::clipboard::{outbound_channel, Side};
+
+    #[test]
+    fn a_client_offer_that_crossed_a_host_copy_is_ignored() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let (out, _rx) = outbound_channel();
+            let bridge = Bridge::new(
+                Transfers::new(out, Side::Server),
+                Jobs::new(|_, _| {}),
+                None,
+            );
+            let text = || vec!["text/plain".to_string()];
+            let offer = |serial, seen| {
+                bridge.on_remote_offer(serial, seen, text(), Vec::new());
+                bridge.remote.borrow().serial
+            };
+            // Before the host has any selection.
+            assert_eq!(offer(1, Some(0)), 1);
+            // A host copy goes out as serial 1; an offer made before the client saw it loses.
+            bridge.on_selection(text());
+            assert_eq!(offer(2, Some(0)), 1);
+            assert_eq!(offer(3, Some(1)), 3);
+            // An older client says nothing, and still wins as before.
+            assert_eq!(offer(4, None), 4);
+            // A cleared host clipboard has nothing to keep.
+            bridge.on_selection(Vec::new());
+            assert_eq!(offer(5, Some(1)), 5);
+        });
     }
 }

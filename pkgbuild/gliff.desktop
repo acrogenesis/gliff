@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Gliff
-GenericName=Remote Desktop
-Comment=Remote-desktop a Hyprland session over SSH
+Name=Remote Omarchy
+GenericName=Remote Desktop Client
+Comment=Remote-desktop another Omarchy machine over SSH
 Exec=gliff
 Icon=gliff
 Terminal=false
 Categories=Network;RemoteAccess;
-Keywords=remote;desktop;ssh;hyprland;
+Keywords=remote;desktop;ssh;omarchy;hyprland;gliff;
 StartupWMClass=gliff

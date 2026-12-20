@@ -44,6 +44,8 @@ pub enum ToWorker {
     /// The local clipboard changed: refuse requests against the current
     /// offer and stop serving it. A `LocalOffer` may follow.
     RevokeLocal,
+    /// Receipt on the UI thread orders remote selections against local copies.
+    SawServerOffer(u32),
     /// The local clipboard changed to these forwardable mime types and files.
     /// An empty offer withdraws the previous one: it takes a fresh serial,
     /// so requests against the old one are refused.
@@ -86,6 +88,7 @@ pub struct Bridge {
     /// The last serial offered, kept across revocations so a new offer does
     /// not restart at 1 and match a serial the peer still holds.
     last_serial: Cell<u32>,
+    seen_server: Cell<u32>,
     local_mimes: RefCell<Vec<String>>,
     local_files: RefCell<LocalFiles>,
     local_generation: Cell<u64>,
@@ -103,6 +106,7 @@ impl Bridge {
             status,
             local_serial: Rc::new(Cell::new(None)),
             last_serial: Cell::new(0),
+            seen_server: Cell::new(0),
             local_mimes: RefCell::default(),
             local_files: RefCell::default(),
             local_generation: Cell::new(0),
@@ -116,6 +120,7 @@ impl Bridge {
                 serial,
                 mime_types,
                 files,
+                ..
             }) => {
                 let previous = std::mem::replace(
                     &mut *self.remote.borrow_mut(),
@@ -201,6 +206,7 @@ impl Bridge {
     pub fn on_ui(&self, cmd: ToWorker) {
         match cmd {
             ToWorker::Send(_) | ToWorker::Zoom(_) => {}
+            ToWorker::SawServerOffer(serial) => self.seen_server.set(serial),
             ToWorker::RevokeLocal => {
                 self.local_serial.set(None);
                 self.local_mimes.borrow_mut().clear();
@@ -218,6 +224,7 @@ impl Bridge {
                 self.local_generation.set(generation);
                 *self.local_mimes.borrow_mut() = mime_types.clone();
                 let entries = files.entries.clone();
+                let seen_server = Some(self.seen_server.get());
                 *self.local_files.borrow_mut() = files;
                 let transfers = self.transfers.clone();
                 tokio::task::spawn_local(async move {
@@ -226,6 +233,7 @@ impl Bridge {
                             serial,
                             mime_types,
                             files: entries,
+                            seen_server,
                         })
                         .await;
                 });
@@ -426,7 +434,7 @@ mod tests {
             let revoked = rx.recv().await.unwrap();
             assert!(matches!(
                 revoked.0,
-                ClipboardMsg::Offer { serial: 2, ref mime_types, ref files }
+                ClipboardMsg::Offer { serial: 2, ref mime_types, ref files, .. }
                     if mime_types.is_empty() && files.is_empty()
             ));
             for (id, serial) in [(2, 1), (4, 2)] {
