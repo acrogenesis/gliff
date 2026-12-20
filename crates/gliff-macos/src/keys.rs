@@ -63,7 +63,7 @@ const KEYS: &[(u16, u32)] = &[
     (60, 54),
     (61, 100),
     (62, 97),
-    (64, 87),
+    (64, 187), // F17
     (65, 83),
     (67, 55),
     (69, 78),
@@ -88,11 +88,12 @@ const KEYS: &[(u16, u32)] = &[
     (99, 61),
     (100, 66),
     (101, 67),
-    (103, 68),
+    (103, 87), // F11
     (105, 99),
     (106, 183),
     (107, 70),
-    (109, 88),
+    (109, 68), // F10
+    (111, 88), // F12
     (113, 119),
     (114, 110),
     (115, 102),
@@ -121,6 +122,15 @@ pub fn mac(evdev: u32) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_keys_use_their_evdev_codes_in_both_directions() {
+        // Apple kVK_F10, kVK_F11, kVK_F12 and kVK_F17 → Linux KEY_F*.
+        for (apple, linux) in [(109, 68), (103, 87), (111, 88), (64, 187)] {
+            assert_eq!(evdev(apple), Some(linux));
+            assert_eq!(mac(linux), Some(apple));
+        }
+    }
 
     #[test]
     fn positions_roundtrip_without_collisions() {

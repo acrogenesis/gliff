@@ -3,8 +3,8 @@ use bytes::Bytes;
 #[cfg(any(target_os = "macos", test))]
 use clap::Parser;
 use gliff_proto::{
-    features, is_incompatible, ChromaMode, ClientCaps, ClientMsg, Codec, ServerMsg,
-    FEATURE_CURSOR_IN_VIDEO, PROTOCOL_VERSION,
+    is_incompatible, ChromaMode, ClientCaps, ClientMsg, Codec, ServerMsg, FEATURE_CURSOR_IN_VIDEO,
+    PROTOCOL_VERSION,
 };
 #[cfg(target_os = "macos")]
 use gliff_transport::spawn_ssh;
@@ -160,10 +160,9 @@ where
                 max_width: 3840,
                 max_height: 2160,
                 chroma: vec![ChromaMode::Single420, ChromaMode::Dual420],
-                features: features()
-                    .into_iter()
-                    .chain([FEATURE_CURSOR_IN_VIDEO.to_string()])
-                    .collect(),
+                // AppKit drops auto-repeats and does not send lock snapshots.
+                // Leave repeat to the host's virtual keyboard.
+                features: vec![FEATURE_CURSOR_IN_VIDEO.into()],
             },
         }),
     )
@@ -486,6 +485,7 @@ fn server_payload(m: &ServerMsg) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gliff_proto::{FEATURE_CLIENT_REPEAT, FEATURE_LOCK_STATE};
 
     #[cfg(unix)]
     #[test]
@@ -669,6 +669,28 @@ mod tests {
                     .to_string()
                     .contains("stopped responding"));
                 assert_eq!(started.elapsed(), Duration::from_secs(20));
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn hello_requests_cursor_without_taking_over_repeat_or_locks() -> Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (client, server) = tokio::io::duplex(4096);
+                let (rd, wr) = tokio::io::split(client);
+                let mut peer = Framed::new(server);
+                let hello = tokio::select! {
+                    msg = peer.read_msg::<ClientMsg>() => msg?,
+                    result = session(rd, wr, "fixture", Some(1)) => panic!("no Hello: {result:?}"),
+                };
+                let ClientMsg::Hello { caps, .. } = hello else {
+                    panic!("expected Hello");
+                };
+                assert!(caps.features.iter().any(|f| f == FEATURE_CURSOR_IN_VIDEO));
+                assert!(!caps.features.iter().any(|f| f == FEATURE_CLIENT_REPEAT));
+                assert!(!caps.features.iter().any(|f| f == FEATURE_LOCK_STATE));
                 Ok(())
             })
             .await

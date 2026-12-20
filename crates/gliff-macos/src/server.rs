@@ -2,9 +2,8 @@ use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use clap::Parser;
 use gliff_proto::{
-    features, version_mismatch, ChromaMode, ClientMsg, Codec, Greeting, OutputInfo, ServerMsg,
-    SessionInfo, ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_VERSION, FEATURE_CURSOR_IN_VIDEO,
-    PROTOCOL_VERSION,
+    version_mismatch, ChromaMode, ClientMsg, Codec, Greeting, OutputInfo, ServerMsg, SessionInfo,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_VERSION, FEATURE_CURSOR_IN_VIDEO, PROTOCOL_VERSION,
 };
 use gliff_transport::Framed;
 use serde_json::{json, Value};
@@ -256,10 +255,7 @@ where
                 height,
                 scale_milli: scale,
             }],
-            features: features()
-                .into_iter()
-                .chain([FEATURE_CURSOR_IN_VIDEO.to_string()])
-                .collect(),
+            features: vec![FEATURE_CURSOR_IN_VIDEO.into()],
         })
         .await?;
     writer
@@ -482,7 +478,7 @@ mod tests {
         });
         assert!(matches!(
             viewer_rd.read_msg::<ServerMsg>().await.unwrap(),
-            ServerMsg::HelloAck { .. }
+            ServerMsg::HelloAck { features, .. } if features == [FEATURE_CURSOR_IN_VIDEO]
         ));
         assert!(matches!(
             viewer_rd.read_msg::<ServerMsg>().await.unwrap(),

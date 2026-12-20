@@ -16,6 +16,7 @@ type Native = mpsc::Sender<(u8, Vec<u8>)>;
 type Outbound = mpsc::Receiver<(ClipboardMsg, Bytes)>;
 
 pub struct Bridge {
+    side: Side,
     transfers: Transfers,
     out: RefCell<Option<Outbound>>,
     native: Native,
@@ -27,6 +28,7 @@ impl Bridge {
     pub fn new(side: Side, native: Native) -> Self {
         let (out, rx) = outbound_channel();
         Self {
+            side,
             transfers: Transfers::new(out, side),
             out: RefCell::new(Some(rx)),
             native,
@@ -61,6 +63,12 @@ impl Bridge {
         *self.text.borrow_mut() = text;
         ClipboardMsg::Offer {
             serial: self.serial.get(),
+            seen_server: match self.side {
+                Side::Client => ev["seen_server"]
+                    .as_u64()
+                    .and_then(|s| u32::try_from(s).ok()),
+                Side::Server => None,
+            },
             mime_types: mimes,
             files: vec![],
         }
@@ -68,8 +76,19 @@ impl Bridge {
     pub fn peer(&self, msg: ClipboardMsg, payload: Bytes) {
         match self.transfers.on_msg(msg, payload) {
             Some(Event::Offer {
-                serial, mime_types, ..
+                serial,
+                seen_server,
+                mime_types,
+                ..
             }) => {
+                // A client copy made before our last offer reached its UI
+                // must not replace the host's newer selection.
+                if self.side == Side::Server
+                    && seen_server.is_some_and(|s| s != self.serial.get())
+                    && self.text.borrow().is_some()
+                {
+                    return;
+                }
                 let mime = mime_types.into_iter().find(|m| is_text_mime(m));
                 *self.remote.borrow_mut() = mime.map(|m| (serial, m));
                 let native = self.native.clone();
@@ -174,6 +193,37 @@ pub fn native_commands(commands: mpsc::Sender<Value>) -> Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn crossed_copies_keep_host_text_until_the_viewer_has_seen_it() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (native, mut rx) = mpsc::channel(2);
+                let server = Bridge::new(Side::Server, native.clone());
+                let client = Bridge::new(Side::Client, native);
+                let local = server.local_offer(&json!({"text":"host"}));
+                assert!(matches!(
+                    local,
+                    ClipboardMsg::Offer {
+                        seen_server: None,
+                        ..
+                    }
+                ));
+                for seen in [0, 1] {
+                    let offer = client.local_offer(&json!({"text":"client", "seen_server":seen}));
+                    server.peer(offer, Bytes::new());
+                }
+                let (_, bytes) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap()["serial"],
+                    2
+                );
+            })
+            .await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn native_text_is_fetched_only_when_pasted_and_stale_pastes_fail() {
         tokio::task::LocalSet::new()

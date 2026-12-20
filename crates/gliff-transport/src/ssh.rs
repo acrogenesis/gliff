@@ -64,10 +64,10 @@ fn ssh_command(target: &SshTarget) -> Command {
         .arg("-o")
         .arg("IPQoS=lowdelay")
         .args(&target.ssh_args);
-    // No terminal to answer the host-key prompt: trust a host on first
+    // No native helper to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
     // the user's ssh config leaves the default, since -o would override it.
-    if host_key_checking_is_default(target) {
+    if target.askpass.is_none() && host_key_checking_is_default(target) {
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
     }
     cmd.arg("--").arg(&target.host).arg(remote_command(target));
@@ -154,8 +154,14 @@ mod tests {
             .any(|a| a == ["--", "-oProxyCommand=untrusted"]));
         assert!(args.windows(2).any(|a| a == ["-p", "2222"]));
         assert_eq!(cmd.as_std().get_envs().count(), 0);
+        target.host = "office".into();
+        target.ssh_args = vec!["-F".into(), "/dev/null".into()];
         target.askpass = Some("/native/helper".into());
         let cmd = ssh_command(&target);
+        assert!(!cmd
+            .as_std()
+            .get_args()
+            .any(|arg| arg == "StrictHostKeyChecking=accept-new"));
         let vars: std::collections::BTreeMap<_, _> = cmd
             .as_std()
             .get_envs()

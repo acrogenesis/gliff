@@ -135,6 +135,7 @@ final class PasteProvider: NSObject, NSPasteboardItemDataProvider {
 final class Clipboard {
     var provider: PasteProvider?
     var observed = Int.min
+    var seenServer: UInt32 = 0
     var timer: Timer?
     let lock = NSLock()
     func start() {
@@ -146,7 +147,7 @@ final class Clipboard {
         observed = pb.changeCount
         lock.lock(); provider = nil; lock.unlock()
         let text = pb.string(forType: .string)
-        event(["type": "clipboard", "text": (text.map { $0.utf8.count <= 1024*1024 ? $0 : "" } as Any?) ?? NSNull()])
+        event(["type": "clipboard", "seen_server": seenServer, "text": (text.map { $0.utf8.count <= 1024*1024 ? $0 : "" } as Any?) ?? NSNull()])
     }
     // Called on the pipe reader, including while the main thread is pasting.
     func receive(_ cmd: [String: Any]) -> Bool {
@@ -156,11 +157,12 @@ final class Clipboard {
         return true
     }
     func command(_ cmd: [String: Any]) {
-        guard cmd["type"] as? String == "clipboard_offer" else { return }
+        guard cmd["type"] as? String == "clipboard_offer", let serial = cmd["serial"] as? UInt32 else { return }
+        seenServer = serial
         let pb = NSPasteboard.general
         pb.clearContents()
         lock.lock()
-        if cmd["text"] as? Bool == true, let serial = cmd["serial"] as? UInt32 {
+        if cmd["text"] as? Bool == true {
             let p = PasteProvider(serial); let item = NSPasteboardItem()
             item.setDataProvider(p, forTypes: [.string]); provider = p
             pb.writeObjects([item])
