@@ -23,10 +23,12 @@ pub(crate) struct Cli {
     #[arg(long, conflicts_with = "listen")]
     stdio: bool,
     /// Dev only: listen on a TCP address (no auth; localhost).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["outputs", "permissions"])]
+    #[serde(skip)]
     listen: Option<String>,
     /// Allow an unauthenticated development listener on non-loopback addresses.
     #[arg(long, requires = "listen")]
+    #[serde(skip)]
     allow_remote: bool,
     #[arg(long, default_value = "auto", conflicts_with = "headless")]
     output: String,
@@ -74,12 +76,27 @@ pub fn server_main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = tokio::task::LocalSet::new().block_on(&rt, crate::host_bridge::relay(&cli));
+    let result = tokio::task::LocalSet::new().block_on(&rt, relay(&cli));
     // Tokio's stdin reader uses an uncancellable blocking read. If the app
     // fails while SSH stdin is still open, Runtime::drop would wait forever
     // and prevent the client from receiving the final error/EOF.
     rt.shutdown_timeout(Duration::from_millis(100));
     result
+}
+
+async fn relay(cli: &Cli) -> Result<()> {
+    // The terminal process owns the listener. Don't launch a separate app
+    // until a viewer connects, or it could keep listening after Ctrl-C.
+    if let Some(addr) = &cli.listen {
+        let listener = gliff_transport::bind_development_listener(addr, cli.allow_remote).await?;
+        let (socket, _) = listener.accept().await?;
+        drop(listener);
+        socket.set_nodelay(true)?;
+        let (rd, wr) = socket.into_split();
+        crate::host_bridge::relay(cli, rd, wr).await
+    } else {
+        crate::host_bridge::relay(cli, tokio::io::stdin(), tokio::io::stdout()).await
+    }
 }
 
 pub(crate) async fn run<R, W>(rd: R, mut wr: W, cli: &Cli) -> Result<()>
@@ -113,15 +130,7 @@ where
         use std::io::IsTerminal;
         ensure!(!std::io::stdout().is_terminal(), "--stdio requires a pipe");
     }
-    if let Some(addr) = &cli.listen {
-        let listener = gliff_transport::bind_development_listener(addr, cli.allow_remote).await?;
-        let (socket, _) = listener.accept().await?;
-        socket.set_nodelay(true)?;
-        let (rd, wr) = tokio::io::split(socket);
-        session(rd, wr, cli).await
-    } else {
-        session(rd, wr, cli).await
-    }
+    session(rd, wr, cli).await
 }
 
 async fn session<R, W>(rd: R, wr: W, cfg: &Cli) -> Result<()>
@@ -341,7 +350,7 @@ where
                 frame = capture.recv() => {
                     let (kind, frame) = frame.context("capture stopped")??;
                     if kind == native::EVENT { let ev: Value = serde_json::from_slice(&frame)?; if ev["type"] == "error" { bail!("{}", ev["message"]); }
-                    if ev["type"] == "clipboard" { clipboard.local(&ev).await?; } else if ev["type"] == "paste" { clipboard.paste(&ev); } continue; }
+                    if ev["type"] == "clipboard" { clipboard.try_local(&ev)?; } else if ev["type"] == "paste" { clipboard.paste(&ev); } continue; }
                     ensure!(kind == native::PIXELS, "unknown capture packet");
                     let (w,h,s) = native::geometry(&frame)?;
                     if (w,h,s) != (width,height,scale) {

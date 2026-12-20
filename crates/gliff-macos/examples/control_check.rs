@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
         .await?;
     let mut next = 0;
     let mut offered = false;
+    let mut seen_server = 0;
     let mut received = false;
     let mut served = false;
     let mut frames = 0;
@@ -107,7 +108,7 @@ async fn main() -> Result<()> {
                         next += 1;
                     }
                     if elapsed >= 3000 && !offered {
-                        writer.write_msg(&ClientMsg::ClipboardOffer { serial: 100, mime_types: vec![TEXT_MIME.into()], files: vec![] }).await?;
+                        writer.write_msg(&ClientMsg::ClipboardOffer { serial: 100, seen_server: Some(seen_server), mime_types: vec![TEXT_MIME.into()], files: vec![] }).await?;
                         offered = true;
                     }
                     if elapsed >= 10000 { break; }
@@ -119,9 +120,12 @@ async fn main() -> Result<()> {
                             writer.write_msg(&ClientMsg::FrameAck { frame_id, decoded_at_ms: 0 }).await?;
                             frames += 1;
                         }
-                        ServerMsg::ClipboardOffer { serial, mime_types, .. } if !received && mime_types.iter().any(|m| m == TEXT_MIME) => {
-                            text.clear();
-                            writer.write_msg(&ClientMsg::ClipboardRequest { id: 1, serial, item: ClipboardItem::Mime(TEXT_MIME.into()) }).await?;
+                        ServerMsg::ClipboardOffer { serial, mime_types, .. } => {
+                            seen_server = serial;
+                            if !received && mime_types.iter().any(|m| m == TEXT_MIME) {
+                                text.clear();
+                                writer.write_msg(&ClientMsg::ClipboardRequest { id: 1, serial, item: ClipboardItem::Mime(TEXT_MIME.into()) }).await?;
+                            }
                         }
                         ServerMsg::ClipboardData { id, data_len, done, .. } => {
                             text.extend_from_slice(&reader.read_payload(data_len).await?);

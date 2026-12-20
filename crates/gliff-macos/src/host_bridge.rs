@@ -87,7 +87,11 @@ where
 }
 
 #[cfg(target_os = "macos")]
-pub async fn relay(config: &crate::server::Cli) -> Result<()> {
+pub async fn relay(
+    config: &crate::server::Cli,
+    source: impl AsyncRead + Unpin,
+    sink: impl AsyncWrite + Unpin,
+) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -127,19 +131,26 @@ pub async fn relay(config: &crate::server::Cli) -> Result<()> {
         .await
         .context("Gliff host app did not start in the logged-in desktop")??;
     send(&mut socket, STATUS, &serde_json::to_vec(config)?).await?;
-    let (rd, wr) = socket.into_split();
-    let mut inbound = tokio::task::spawn_local(input(tokio::io::stdin(), wr));
-    let outbound = output(rd, tokio::io::stdout());
+    forward(socket, source, sink).await
+}
+
+// Keep both halves owned by the relay future: cancelling it closes the app's
+// input even if the viewer hasn't sent anything or is still connected.
+async fn forward(
+    socket: impl AsyncRead + AsyncWrite + Unpin,
+    source: impl AsyncRead + Unpin,
+    sink: impl AsyncWrite + Unpin,
+) -> Result<()> {
+    let (rd, wr) = tokio::io::split(socket);
+    let outbound = output(rd, sink);
     tokio::pin!(outbound);
-    let result = tokio::select! {
+    tokio::select! {
         result = &mut outbound => result,
-        result = &mut inbound => match result? {
-            Ok(()) => outbound.await,
-            Err(error) => Err(error),
-        },
-    };
-    inbound.abort();
-    result
+        result = input(source, wr) => {
+            result?;
+            outbound.await
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -204,6 +215,24 @@ mod tests {
         let (sink, _unread) = tokio::io::duplex(1);
         assert!(format!("{:#}", output(rd, sink).await.unwrap_err())
             .contains("host relay write timed out"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_relay_disconnects_both_app_and_viewer() -> Result<()> {
+        let (mut app, bridge) = tokio::io::duplex(128);
+        let (mut viewer, socket) = tokio::io::duplex(128);
+        let (rd, wr) = tokio::io::split(socket);
+        let task = tokio::spawn(forward(bridge, rd, wr));
+        viewer.write_all(b"hello").await?;
+        assert_eq!(packet(&mut app).await?, (DATA, b"hello".to_vec()));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(viewer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await?;
+        Ok(())
     }
 
     #[tokio::test]

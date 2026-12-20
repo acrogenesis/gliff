@@ -44,11 +44,6 @@ impl Bridge {
         self.transfers.try_send(self.local_offer(ev))?;
         Ok(())
     }
-    #[cfg(any(target_os = "macos", test))]
-    pub async fn local(&self, ev: &Value) -> Result<()> {
-        self.transfers.send(self.local_offer(ev)).await?;
-        Ok(())
-    }
     fn local_offer(&self, ev: &Value) -> ClipboardMsg {
         let text = ev["text"]
             .as_str()
@@ -224,6 +219,19 @@ mod tests {
             .await;
     }
 
+    #[test]
+    fn host_copy_reports_backpressure_without_waiting_for_the_session_loop() {
+        let (native, _rx) = mpsc::channel(1);
+        let host = Bridge::new(Side::Server, native);
+        let outbound = host.take_outbound();
+        let copy = json!({"text":"host"});
+        for _ in 0..outbound.capacity() {
+            host.try_local(&copy).unwrap();
+        }
+        let error = host.try_local(&copy).unwrap_err();
+        assert!(error.to_string().contains("clipboard send queue is full"));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn native_text_is_fetched_only_when_pasted_and_stale_pastes_fail() {
         tokio::task::LocalSet::new()
@@ -235,8 +243,7 @@ mod tests {
                 let mut from_source = source.take_outbound();
                 let mut from_dest = dest.take_outbound();
                 source
-                    .local(&json!({"text":"hello from the Mac"}))
-                    .await
+                    .try_local(&json!({"text":"hello from the Mac"}))
                     .unwrap();
                 let (offer, payload) = from_source.recv().await.unwrap();
                 dest.peer(offer, payload);

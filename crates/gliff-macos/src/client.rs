@@ -116,7 +116,7 @@ pub fn client_main() -> Result<()> {
             let stream = tokio::net::TcpStream::connect(addr).await?;
             stream.set_nodelay(true)?;
             let (rd, wr) = tokio::io::split(stream);
-            session(rd, wr, &host, cli.check_frames).await
+            session(rd, wr, &host, cli.check_frames, Transport::Tcp).await
         } else {
             selected.validate()?;
             let mut target = cli.ssh_target(&selected);
@@ -130,7 +130,14 @@ pub fn client_main() -> Result<()> {
                 target.server_args.extend(["--output".into(), output]);
             }
             let mut ssh = spawn_ssh(&target)?;
-            let result = session(ssh.stdout, ssh.stdin, &host, cli.check_frames).await;
+            let result = session(
+                ssh.stdout,
+                ssh.stdin,
+                &host,
+                cli.check_frames,
+                Transport::Ssh,
+            )
+            .await;
             let _ = ssh.child.kill().await;
             result
         }
@@ -138,36 +145,64 @@ pub fn client_main() -> Result<()> {
 }
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SSH_SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 
-async fn session<R, W>(rd: R, wr: W, host: &str, check: Option<u32>) -> Result<()>
+enum Transport {
+    Tcp,
+    Ssh,
+}
+
+async fn session<R, W>(
+    rd: R,
+    wr: W,
+    host: &str,
+    check: Option<u32>,
+    transport: Transport,
+) -> Result<()>
 where
     R: AsyncRead + Unpin + 'static,
     W: AsyncWrite + Unpin + 'static,
 {
     let mut reader = Framed::new(rd);
     let mut writer = Framed::new(wr);
-    tokio::time::timeout(
-        WRITE_TIMEOUT,
-        writer.write_msg(&ClientMsg::Hello {
-            version: PROTOCOL_VERSION,
-            keymap: if check.is_none() {
-                local_keymap().await?
-            } else {
-                String::new()
-            },
-            caps: ClientCaps {
-                codecs: vec![Codec::H264],
-                max_width: 3840,
-                max_height: 2160,
-                chroma: vec![ChromaMode::Single420, ChromaMode::Dual420],
-                // AppKit drops auto-repeats and does not send lock snapshots.
-                // Leave repeat to the host's virtual keyboard.
-                features: vec![FEATURE_CURSOR_IN_VIDEO.into()],
-            },
-        }),
-    )
-    .await
-    .context("network write timed out")??;
+    let hello = ClientMsg::Hello {
+        version: PROTOCOL_VERSION,
+        keymap: if check.is_none() {
+            local_keymap().await?
+        } else {
+            String::new()
+        },
+        caps: ClientCaps {
+            codecs: vec![Codec::H264],
+            max_width: 3840,
+            max_height: 2160,
+            chroma: vec![ChromaMode::Single420, ChromaMode::Dual420],
+            // AppKit drops auto-repeats and does not send lock snapshots.
+            // Leave repeat to the host's virtual keyboard.
+            features: vec![FEATURE_CURSOR_IN_VIDEO.into()],
+        },
+    };
+    // SSH may still be prompting, and the keymap may not fit in its stdin
+    // pipe. Wait for the first reply before opening the viewer, generating
+    // input or starting the established session's heartbeat and deadlines.
+    let mut first = match transport {
+        Transport::Ssh => {
+            let reply = tokio::time::timeout(SSH_SETUP_TIMEOUT, async {
+                writer.write_msg(&hello).await?;
+                reader.read_msg::<ServerMsg>().await
+            })
+            .await
+            .context("SSH connection timed out")?;
+            Some(reply)
+        }
+        Transport::Tcp => {
+            tokio::time::timeout(WRITE_TIMEOUT, writer.write_msg(&hello))
+                .await
+                .context("network write timed out")??;
+            None
+        }
+    };
+    drop(hello);
     let mut helper = if check.is_none() {
         Some(native::spawn(
             "app",
@@ -226,7 +261,10 @@ where
     let reads = tokio::task::spawn_local(async move {
         loop {
             let msg = async {
-                let m = reader.read_msg::<ServerMsg>().await?;
+                let m = match first.take() {
+                    Some(reply) => reply?,
+                    None => reader.read_msg::<ServerMsg>().await?,
+                };
                 let p = reader.read_payload(server_payload(&m)).await?;
                 Ok((m, p))
             }
@@ -601,7 +639,7 @@ mod tests {
                 });
                 let result = tokio::time::timeout(
                     Duration::from_secs(3),
-                    session(client_rd, client_wr, "fixture", Some(4)),
+                    session(client_rd, client_wr, "fixture", Some(4), Transport::Tcp),
                 )
                 .await?;
                 server.abort();
@@ -645,12 +683,58 @@ mod tests {
                     }
                     anyhow::bail!("unexpected idle input")
                 });
-                let result = session(client_rd, client_wr, "idle", Some(1)).await;
+                let result = session(client_rd, client_wr, "idle", Some(1), Transport::Tcp).await;
                 assert!(result
                     .unwrap_err()
                     .to_string()
                     .contains("connection closed"));
                 assert!(peer.await?? >= 7);
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ssh_prompts_can_delay_both_hello_and_reply_but_not_idle_timeout() -> Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // A small pipe blocks the keymap write; a larger one lets
+                // Hello through while SSH is still waiting for a password.
+                for size in [16, 4096] {
+                    let (client, peer) = tokio::io::duplex(size);
+                    let (rd, wr) = tokio::io::split(client);
+                    let mut peer = Framed::new(peer);
+                    let started = tokio::time::Instant::now();
+                    let task = tokio::task::spawn_local(session(
+                        rd,
+                        wr,
+                        "office",
+                        Some(1),
+                        Transport::Ssh,
+                    ));
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    assert!(matches!(
+                        peer.read_msg::<ClientMsg>().await?,
+                        ClientMsg::Hello { .. }
+                    ));
+                    peer.write_msg(&ServerMsg::HelloAck {
+                        version: PROTOCOL_VERSION,
+                        session: gliff_proto::SessionInfo {
+                            headless: false,
+                            output: "office".into(),
+                        },
+                        outputs: vec![],
+                        features: vec![],
+                    })
+                    .await?;
+                    let drain = tokio::task::spawn_local(async move {
+                        while let Ok(ClientMsg::Ping { .. }) = peer.read_msg::<ClientMsg>().await {}
+                    });
+                    let error = task.await?.unwrap_err();
+                    drain.abort();
+                    assert!(error.to_string().contains("stopped responding"));
+                    assert_eq!(started.elapsed(), Duration::from_secs(50));
+                }
                 Ok(())
             })
             .await
@@ -663,7 +747,7 @@ mod tests {
                 let (client, _silent_peer) = tokio::io::duplex(65536);
                 let (rd, wr) = tokio::io::split(client);
                 let started = tokio::time::Instant::now();
-                let result = session(rd, wr, "silent", Some(1)).await;
+                let result = session(rd, wr, "silent", Some(1), Transport::Tcp).await;
                 assert!(result
                     .unwrap_err()
                     .to_string()
@@ -683,7 +767,7 @@ mod tests {
                 let mut peer = Framed::new(server);
                 let hello = tokio::select! {
                     msg = peer.read_msg::<ClientMsg>() => msg?,
-                    result = session(rd, wr, "fixture", Some(1)) => panic!("no Hello: {result:?}"),
+                    result = session(rd, wr, "fixture", Some(1), Transport::Tcp) => panic!("no Hello: {result:?}"),
                 };
                 let ClientMsg::Hello { caps, .. } = hello else {
                     panic!("expected Hello");
@@ -726,7 +810,7 @@ mod tests {
                     });
                     let error = tokio::time::timeout(
                         WRITE_TIMEOUT + Duration::from_secs(1),
-                        session(rd, wr, "stalled", Some(1)),
+                        session(rd, wr, "stalled", Some(1), Transport::Tcp),
                     )
                     .await?
                     .unwrap_err();
